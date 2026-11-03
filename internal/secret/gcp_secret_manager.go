@@ -107,6 +107,10 @@ const (
 	// The secret value is a JSON encoding of the BlueskyCredentials.
 	NameBlueskyAPISecret = "bluesky-api-secret"
 
+	// NameBufferAPISecret is the secret name for Buffer API credentials.
+	// The secret value is a JSON encoding of BufferCredentials.
+	NameBufferAPISecret = "buffer-api-secret"
+
 	// NameMacServiceAPIKey is the secret name for the MacService API key.
 	NameMacServiceAPIKey = "macservice-api-key"
 
@@ -127,6 +131,25 @@ func (t BlueskyCredentials) String() string {
 
 func (t BlueskyCredentials) GoString() string {
 	return fmt.Sprintf("secret.BlueskyCredentials{Handle:%q Server:%q AccessToken:(redacted)}", t.Handle, t.Server)
+}
+
+// BufferCredentials holds Buffer API credentials and a target channel selector.
+//
+// Although ChannelID is a non-secret selector that identifies which connected
+// social media account a post should target, it is stored alongside
+// AccessToken in Secret Manager so that channel routing can be updated or
+// swapped between staging and production without rebuilding relui.
+type BufferCredentials struct {
+	AccessToken string // Buffer Bearer API key
+	ChannelID   string // Buffer channel ID for the target social media account (e.g., x.com/golang)
+}
+
+func (c BufferCredentials) String() string {
+	return fmt.Sprintf("{(redacted) %s}", c.ChannelID)
+}
+
+func (c BufferCredentials) GoString() string {
+	return fmt.Sprintf("secret.BufferCredentials{AccessToken:(redacted) ChannelID:%q}", c.ChannelID)
 }
 
 // TwitterCredentials holds Twitter API credentials.
