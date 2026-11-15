@@ -360,6 +360,7 @@ func uploadToGCS(ctx context.Context, fields map[string]string, file io.Reader, 
 	if err != nil {
 		return fmt.Errorf("http request failed: %w", err)
 	}
+	res.Body.Close()
 	if res.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("http post failed: status code=%d", res.StatusCode)
 	}

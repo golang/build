@@ -199,9 +199,11 @@ func writeCertificateToDisk(b []byte) (string, error) {
 		return "", err
 	}
 	if err := tf.Chmod(0600); err != nil {
+		tf.Close()
 		return "", err
 	}
 	if _, err := tf.Write(b); err != nil {
+		tf.Close()
 		return "", err
 	}
 	return tf.Name(), tf.Close()

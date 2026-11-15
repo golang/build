@@ -308,6 +308,7 @@ Repeat:
 		if *md {
 			os.Stdout.WriteString(signature)
 		}
+		cancel()
 		return
 	}
 

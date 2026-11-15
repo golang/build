@@ -123,13 +123,16 @@ func AppendRecordToFile(filename string, data []byte) error {
 	}
 	off, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
+		f.Close()
 		return err
 	}
 	st, err := f.Stat()
 	if err != nil {
+		f.Close()
 		return err
 	}
 	if off != st.Size() {
+		f.Close()
 		return fmt.Errorf("Size %v != offset %v", st.Size(), off)
 	}
 	if err := WriteRecord(f, off, data); err != nil {

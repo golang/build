@@ -52,11 +52,13 @@ func Download(file, url string) error {
 		return err
 	}
 	if res.StatusCode != 200 {
+		res.Body.Close()
 		return fmt.Errorf("HTTP status code of %s was %v", url, res.Status)
 	}
 	modStr := res.Header.Get("Last-Modified")
 	modTime, err := http.ParseTime(modStr)
 	if err != nil {
+		res.Body.Close()
 		return fmt.Errorf("invalid or missing Last-Modified header %q: %v", modStr, err)
 	}
 	tmp := file + ".tmp"
@@ -64,11 +66,13 @@ func Download(file, url string) error {
 	os.Remove(file)
 	f, err := os.Create(tmp)
 	if err != nil {
+		res.Body.Close()
 		return err
 	}
 	_, err = io.Copy(f, res.Body)
 	res.Body.Close()
 	if err != nil {
+		f.Close()
 		return fmt.Errorf("error copying %v to %v: %v", url, file, err)
 	}
 	if err := f.Close(); err != nil {

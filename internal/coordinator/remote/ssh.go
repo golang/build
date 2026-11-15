@@ -572,9 +572,11 @@ func WriteSSHPrivateKeyToTempFile(key []byte) (path string, err error) {
 		return "", err
 	}
 	if err := tf.Chmod(0600); err != nil {
+		tf.Close()
 		return "", err
 	}
 	if _, err := tf.Write(key); err != nil {
+		tf.Close()
 		return "", err
 	}
 	return tf.Name(), tf.Close()

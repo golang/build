@@ -658,6 +658,7 @@ func (ns *netMutSource) syncSeg(ctx context.Context, seg LogSegmentJSON) (_ file
 		return fileSeg{}, nil, err
 	}
 	if _, err := tf.Write(newContents); err != nil {
+		tf.Close()
 		return fileSeg{}, nil, err
 	}
 	if err := tf.Close(); err != nil {

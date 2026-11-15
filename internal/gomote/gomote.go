@@ -645,6 +645,7 @@ func (ss *SwarmingServer) WriteFileFromURL(ctx context.Context, req *protos.Writ
 			return nil, status.Errorf(codes.Aborted, "failed to get file from URL: %s", err)
 		}
 		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
 			return nil, status.Errorf(codes.Aborted, "unable to get file from %q: response code: %d", req.GetUrl(), resp.StatusCode)
 		}
 		rc = resp.Body

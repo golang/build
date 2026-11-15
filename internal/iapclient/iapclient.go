@@ -40,7 +40,7 @@ var gomoteConfig = &oauth2.Config{
 	Scopes:       []string{"email openid profile"},
 }
 
-func login(ctx context.Context) (*oauth2.Token, error) {
+func postCode() (*codeResponse, error) {
 	resp, err := http.PostForm("https://oauth2.googleapis.com/device/code", url.Values{
 		"client_id": []string{gomoteConfig.ClientID},
 		"scope":     gomoteConfig.Scopes,
@@ -48,11 +48,20 @@ func login(ctx context.Context) (*oauth2.Token, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status on device code request %v", resp.Status)
 	}
 	codeResp := &codeResponse{}
 	if err := json.NewDecoder(resp.Body).Decode(&codeResp); err != nil {
+		return nil, err
+	}
+	return codeResp, nil
+}
+
+func login(ctx context.Context) (*oauth2.Token, error) {
+	codeResp, err := postCode()
+	if err != nil {
 		return nil, err
 	}
 	fmt.Printf("Please visit %v in your browser and enter verification code:\n %v\n", codeResp.VerificationURL, codeResp.UserCode)
@@ -77,12 +86,16 @@ outer:
 				return nil, err
 			}
 			if resp.StatusCode == http.StatusPreconditionRequired {
+				resp.Body.Close()
 				continue
 			}
 			if resp.StatusCode != http.StatusOK {
+				resp.Body.Close()
 				return nil, fmt.Errorf("unexpected status on token request %v", resp.Status)
 			}
-			if err := json.NewDecoder(resp.Body).Decode(refresh); err != nil {
+			err = json.NewDecoder(resp.Body).Decode(refresh)
+			resp.Body.Close()
+			if err != nil {
 				return nil, err
 			}
 			break outer

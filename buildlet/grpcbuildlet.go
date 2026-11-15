@@ -124,6 +124,7 @@ func (b *grpcBuildlet) GetTar(ctx context.Context, dir string) (io.ReadCloser, e
 		return nil, fmt.Errorf("error fetching tgz: %v", err)
 	}
 	if r.StatusCode != http.StatusOK {
+		r.Body.Close()
 		return nil, fmt.Errorf("unexpected status reading tgz: %v", r.Status)
 	}
 	return r.Body, nil
@@ -210,6 +211,7 @@ func (b *grpcBuildlet) upload(ctx context.Context, r io.Reader) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("http request failed: %s", err)
 	}
+	res.Body.Close()
 	if res.StatusCode != http.StatusNoContent {
 		return "", fmt.Errorf("http post failed: status code=%d", res.StatusCode)
 	}

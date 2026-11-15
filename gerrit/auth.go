@@ -289,6 +289,7 @@ func (a digestAuth) setAuth(c *Client, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	defer resp.Body.Close()
 	setDigestAuth(r, a.Username, a.Password, resp, 1)
 	return nil
 }
