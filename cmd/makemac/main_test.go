@@ -224,13 +224,14 @@ func TestHandleObsoleteLeases(t *testing.T) {
 	// * "active-1" uses image "active-image" with default profile (V1_MEDIUM_VM)
 	// * "active-2" uses image "active-image" but is unwanted because config.Count is 1
 	// * "high-core-1-wrong-profile" uses image "high-core-image" with V1_MEDIUM_VM, unwanted because config.Profile is V1_MEDIUM_HIGH_CORE_VM
-	// * "high-core-2-active" uses image "high-core-image" with V1_MEDIUM_HIGH_CORE_VM
+	// * "high-core-2-active" uses image "high-core-image" with V1_MEDIUM_HIGH_CORE_VM and MINI_M4_2024
+	// * "high-core-3-wrong-tags" uses image "high-core-image" with V1_MEDIUM_HIGH_CORE_VM and no VM host tags, unwanted because config.VMHostTags is [MINI_M4_2024]
 	// * "obsolete" uses image "obsolete-image"
 	// * "obsolete-on-swarming2" uses image "obsolete-image" on "swarming2" (as configured)
 	// * "unmanaged" uses image "obsolete-image", but is not managed by makemac.
 	//
 	// handleObsoleteLeases should vacate "active-2", "high-core-1-wrong-profile",
-	// and "obsolete", and none of the others.
+	// "high-core-3-wrong-tags", and "obsolete", and none of the others.
 	config := map[*swarmingConfig][]imageConfig{
 		swarming1: {
 			{
@@ -241,12 +242,13 @@ func TestHandleObsoleteLeases(t *testing.T) {
 				Count:    1,
 			},
 			{
-				Hostname: "high-core",
-				Cert:     "dummy-cert",
-				Key:      "dummy-key",
-				Image:    "high-core-image",
-				Profile:  macservice.V1_MEDIUM_HIGH_CORE_VM,
-				Count:    1,
+				Hostname:   "high-core",
+				Cert:       "dummy-cert",
+				Key:        "dummy-key",
+				Image:      "high-core-image",
+				Profile:    macservice.V1_MEDIUM_HIGH_CORE_VM,
+				VMHostTags: []macservice.VMHostTag{macservice.MINI_M4_2024},
+				Count:      1,
 			},
 		},
 		swarming2: {
@@ -305,6 +307,21 @@ func TestHandleObsoleteLeases(t *testing.T) {
 		"high-core-2-active": {
 			Lease: macservice.Lease{
 				LeaseID:             "high-core-2-active",
+				VMResourceNamespace: macservice.Namespace{ProjectName: project1},
+			},
+			InstanceSpecification: macservice.InstanceSpecification{
+				Profile:    macservice.V1_MEDIUM_HIGH_CORE_VM,
+				VMHostTags: []macservice.VMHostTag{macservice.MINI_M4_2024},
+				DiskSelection: macservice.DiskSelection{
+					ImageHashes: macservice.ImageHashes{
+						BootSHA256: "high-core-image",
+					},
+				},
+			},
+		},
+		"high-core-3-wrong-tags": {
+			Lease: macservice.Lease{
+				LeaseID:             "high-core-3-wrong-tags",
 				VMResourceNamespace: macservice.Namespace{ProjectName: project1},
 			},
 			InstanceSpecification: macservice.InstanceSpecification{
@@ -367,6 +384,7 @@ func TestHandleObsoleteLeases(t *testing.T) {
 	want := []macservice.VacateRequest{
 		{LeaseID: "active-2"},
 		{LeaseID: "high-core-1-wrong-profile"},
+		{LeaseID: "high-core-3-wrong-tags"},
 		{LeaseID: "obsolete"},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
@@ -388,12 +406,13 @@ func TestAddNewLeases(t *testing.T) {
 	// Test leases:
 	// * "image-a-1" uses image "image-a" (V1_MEDIUM_VM) on "swarming1"
 	// * "image-b-wrong-profile" uses image "image-b" on "swarming1", but has profile V1_MEDIUM_VM instead of V1_MEDIUM_HIGH_CORE_VM
+	// * "image-b-wrong-tags" uses image "image-b" on "swarming1" with V1_MEDIUM_HIGH_CORE_VM, but has no VMHostTags instead of [MINI_M4_2024]
 	// * "unmanaged" uses image "image-a", but is not managed by makemac.
 	//
 	// Test images:
 	// * On "swarming1":
 	//   * "image-a" wants 2 instances (default V1_MEDIUM_VM).
-	//   * "image-b" wants 2 instances (V1_MEDIUM_HIGH_CORE_VM).
+	//   * "image-b" wants 2 instances (V1_MEDIUM_HIGH_CORE_VM, MINI_M4_2024).
 	// * On "swarming2":
 	//   * "image-a" wants 1 instances (default V1_MEDIUM_VM).
 	//
@@ -412,12 +431,13 @@ func TestAddNewLeases(t *testing.T) {
 				Count:    2,
 			},
 			{
-				Hostname: "b",
-				Cert:     "dummy-cert",
-				Key:      "dummy-key",
-				Image:    "image-b",
-				Profile:  macservice.V1_MEDIUM_HIGH_CORE_VM,
-				Count:    2,
+				Hostname:   "b",
+				Cert:       "dummy-cert",
+				Key:        "dummy-key",
+				Image:      "image-b",
+				Profile:    macservice.V1_MEDIUM_HIGH_CORE_VM,
+				VMHostTags: []macservice.VMHostTag{macservice.MINI_M4_2024},
+				Count:      2,
 			},
 		},
 		swarming2: {
@@ -452,6 +472,20 @@ func TestAddNewLeases(t *testing.T) {
 			},
 			InstanceSpecification: macservice.InstanceSpecification{
 				Profile: macservice.V1_MEDIUM_VM,
+				DiskSelection: macservice.DiskSelection{
+					ImageHashes: macservice.ImageHashes{
+						BootSHA256: "image-b",
+					},
+				},
+			},
+		},
+		"image-b-wrong-tags": {
+			Lease: macservice.Lease{
+				LeaseID:             "image-b-wrong-tags",
+				VMResourceNamespace: macservice.Namespace{ProjectName: project1},
+			},
+			InstanceSpecification: macservice.InstanceSpecification{
+				Profile: macservice.V1_MEDIUM_HIGH_CORE_VM,
 				DiskSelection: macservice.DiskSelection{
 					ImageHashes: macservice.ImageHashes{
 						BootSHA256: "image-b",
@@ -500,12 +534,18 @@ func TestAddNewLeases(t *testing.T) {
 	if got, want := leaseASwarm1.InstanceSpecification.Profile, macservice.V1_MEDIUM_VM; got != want {
 		t.Errorf("leaseASwarm1 profile = %q, want %q", got, want)
 	}
+	if diff := cmp.Diff([]macservice.VMHostTag(nil), leaseASwarm1.InstanceSpecification.VMHostTags); diff != "" {
+		t.Errorf("leaseASwarm1 VMHostTags mismatch (-want +got):\n%s", diff)
+	}
 	leaseBSwarm1, err := makeLeaseRequest(swarming1, &config[swarming1][1], resolveSecret)
 	if err != nil {
 		t.Fatalf("makeLeaseRequest(b, swarm1) got err %v want nil", err)
 	}
 	if got, want := leaseBSwarm1.InstanceSpecification.Profile, macservice.V1_MEDIUM_HIGH_CORE_VM; got != want {
 		t.Errorf("leaseBSwarm1 profile = %q, want %q", got, want)
+	}
+	if diff := cmp.Diff([]macservice.VMHostTag{macservice.MINI_M4_2024}, leaseBSwarm1.InstanceSpecification.VMHostTags); diff != "" {
+		t.Errorf("leaseBSwarm1 VMHostTags mismatch (-want +got):\n%s", diff)
 	}
 	leaseASwarm2, err := makeLeaseRequest(swarming2, &config[swarming2][0], resolveSecret)
 	if err != nil {

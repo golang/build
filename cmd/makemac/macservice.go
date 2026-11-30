@@ -25,7 +25,7 @@ type readOnlyMacServiceClient struct {
 }
 
 func (r readOnlyMacServiceClient) Lease(req macservice.LeaseRequest) (macservice.LeaseResponse, error) {
-	log.Printf("DRY RUN: Create lease with image %s and profile %s", req.InstanceSpecification.DiskSelection.ImageHashes.BootSHA256, req.InstanceSpecification.Profile)
+	log.Printf("DRY RUN: Create lease with image %s, profile %s, and VM host tags %v", req.InstanceSpecification.DiskSelection.ImageHashes.BootSHA256, req.InstanceSpecification.Profile, req.InstanceSpecification.VMHostTags)
 	return macservice.LeaseResponse{
 		PendingLease: macservice.Lease{LeaseID: "dry-run-lease"},
 	}, nil

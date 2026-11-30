@@ -85,6 +85,8 @@ type InstanceSpecification struct {
 
 	Metadata []MetadataEntry `json:"metadata"`
 
+	VMHostTags []VMHostTag `json:"vmHostTags,omitempty"`
+
 	DiskSelection DiskSelection `json:"diskSelection"`
 }
 
@@ -107,6 +109,12 @@ type NetworkAccessLevel string
 
 const (
 	GOLANG_OSS NetworkAccessLevel = "GOLANG_OSS"
+)
+
+type VMHostTag string
+
+const (
+	MINI_M4_2024 VMHostTag = "MINI_M4_2024" // M4 Pro Mac Mini
 )
 
 type MetadataEntry struct {

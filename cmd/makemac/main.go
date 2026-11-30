@@ -12,8 +12,8 @@
 //     thinks are dead (froze/crashed?) and destroys them.
 //   - Renews MacService leases that both MacService and LUCI agree are healthy
 //     to ensure they don't expire.
-//   - Destroys MacService leases with images or profiles that are not requested
-//     by the configuration in config.go.
+//   - Destroys MacService leases with images, profiles, or VM host tags that
+//     are not requested by the configuration in config.go.
 //   - Launches new MacService leases to ensure that there are the at least as
 //     many leases of each type as specified in the configuration in config.go.
 package main
@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -211,8 +212,9 @@ func logSummary(bots map[string]*spb.BotInfo, leases map[string]macservice.Insta
 
 		image := inst.InstanceSpecification.DiskSelection.ImageHashes.BootSHA256
 		profile := inst.InstanceSpecification.Profile
+		tags := inst.InstanceSpecification.VMHostTags
 
-		log.Printf("\t%s: image=%s\tprofile=%s\tswarming=%s", k, image, profile, swarming)
+		log.Printf("\t%s: image=%s\tprofile=%s\tvm_host_tags=%v\tswarming=%s", k, image, profile, tags, swarming)
 	}
 }
 
@@ -421,12 +423,13 @@ func renewLeases(mc macServiceClient, leases map[string]macservice.Instance) {
 	}
 }
 
-// handleObsoleteLeases vacates any makemac-managed leases with images or
-// profiles that are not requested by config, or that exceed the configured
-// Count. This typically occurs when makemac is updated to roll out a new image
-// version or machine profile, or if Count is reduced for an existing image.
+// handleObsoleteLeases vacates any makemac-managed leases with images,
+// profiles, or VM host tags that are not requested by config, or that exceed
+// the configured Count. This typically occurs when makemac is updated to roll
+// out a new image version, machine profile, or host tag filter, or if Count is
+// reduced for an existing image.
 func handleObsoleteLeases(mc macServiceClient, config map[*swarmingConfig][]imageConfig, leases map[string]macservice.Instance) {
-	log.Printf("Checking for leases with obsolete images or profiles...")
+	log.Printf("Checking for leases with obsolete images, profiles, or VM host tags...")
 
 	// swarming host -> image sha -> image config
 	swarmingImages := make(map[string]map[string]*imageConfig)
@@ -463,10 +466,13 @@ func handleObsoleteLeases(mc macServiceClient, config map[*swarmingConfig][]imag
 
 		image := lease.InstanceSpecification.DiskSelection.ImageHashes.BootSHA256
 		profile := lease.InstanceSpecification.Profile
+		vmHostTags := lease.InstanceSpecification.VMHostTags
 		if config, ok := images[image]; !ok {
 			vacateReason = fmt.Sprintf("it uses an obsolete image %s", image)
 		} else if profile != config.profile() {
 			vacateReason = fmt.Sprintf("it uses profile %s, want %s", profile, config.profile())
+		} else if !slices.Equal(vmHostTags, config.VMHostTags) {
+			vacateReason = fmt.Sprintf("it uses VM host tags %v, want %v", vmHostTags, config.VMHostTags)
 		} else {
 			if _, ok := swarmingImageCount[swarming]; !ok {
 				swarmingImageCount[swarming] = make(map[string]int)
@@ -513,6 +519,7 @@ func makeLeaseRequest(sc *swarmingConfig, ic *imageConfig, resolveSecret func(st
 		InstanceSpecification: macservice.InstanceSpecification{
 			Profile:     ic.profile(),
 			AccessLevel: macservice.GOLANG_OSS,
+			VMHostTags:  ic.VMHostTags,
 			DiskSelection: macservice.DiskSelection{
 				ImageHashes: macservice.ImageHashes{
 					BootSHA256: ic.Image,
@@ -567,7 +574,7 @@ func addNewLeases(
 		imageOrder = append(imageOrder, order)
 	}
 
-	// Count leases matching configured image and profile per swarming host.
+	// Count leases matching configured image, profile, and VM host tags per swarming host.
 	// Each host gets a different configuration. Map of swarming host -> image sha -> count.
 	swarmingImageCount := make(map[string]map[string]int)
 	for _, lease := range leases {
@@ -582,7 +589,7 @@ func addNewLeases(
 		}
 		image := lease.InstanceSpecification.DiskSelection.ImageHashes.BootSHA256
 		ic, ok := images[image]
-		if !ok || lease.InstanceSpecification.Profile != ic.profile() {
+		if !ok || lease.InstanceSpecification.Profile != ic.profile() || !slices.Equal(lease.InstanceSpecification.VMHostTags, ic.VMHostTags) {
 			continue
 		}
 		if _, ok := swarmingImageCount[swarming]; !ok {
