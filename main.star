@@ -554,6 +554,7 @@ BUILDER_TYPES = [
     "plan9-amd64",
     "plan9-arm",
     "solaris-amd64",
+    "wasip1-wasm32_wasmtime",
     "wasip1-wasm_wasmtime",
     "wasip1-wasm_wasmtime-stackswitch",
     "wasip1-wasm_wazero",
@@ -611,6 +612,7 @@ KNOWN_ISSUE_BUILDER_TYPES = {
     "netbsd-amd64": known_issue(issue_number = 61121, skip_x_repos = True),
     "openbsd-386": known_issue(issue_number = 61122, skip_x_repos = True),
     "openbsd-arm": known_issue(issue_number = 67103, skip_x_repos = True),
+    "wasip1-wasm32_wasmtime": known_issue(issue_number = 66711, skip_x_repos = True),
 }
 SECURITY_KNOWN_ISSUE_BUILDER_TYPES = dict(KNOWN_ISSUE_BUILDER_TYPES)
 SECURITY_KNOWN_ISSUE_BUILDER_TYPES.update({
@@ -1383,7 +1385,7 @@ def host_of(builder_type):
     goos, goarch, suffix, _ = split_builder_type(builder_type)
 
     # We run various builds on a Linux host.
-    if goarch == "wasm":
+    if goarch in ["wasm", "wasm32"]:
         return "linux-amd64"
 
     port = "%s-%s" % (goos, goarch)
@@ -1694,7 +1696,7 @@ def define_builder(env, project, go_branch_short, builder_type, known_issue):
         if d.test_deps:
             base_props["tools_extra_test"] = d.test_deps
 
-    # We run GOARCH=wasm builds on linux/amd64 with GOOS/GOARCH set,
+    # We run GOARCH=wasm and GOARCH=wasm32 builds on linux/amd64 with GOOS/GOARCH set,
     # and the applicable Wasm runtime provided as a CIPD dependency.
     #
     # The availability of a given version in CIPD can be checked with:
@@ -1703,9 +1705,14 @@ def define_builder(env, project, go_branch_short, builder_type, known_issue):
     #
     # GOWASM=stackswitch requires newer runtimes with support for the Wasm
     # stack switching proposal.
+    #
+    # GOARCH=wasm32 is supported only with GOOS=wasip1 as of writing (go.dev/issue/63131).
+    # It reuses the same go_wasip1_wasm_exec wrapper and Wasm runtimes as GOARCH=wasm.
     stackswitch = "stackswitch" in run_mods
-    if arch == "wasm":
+    if arch in ["wasm", "wasm32"]:
         if os == "js":
+            if arch != "wasm":
+                fail("GOOS=js is supported only with GOARCH=wasm, not %s" % arch)
             if suffix != "":
                 fail("unknown GOOS=js builder suffix: %s" % suffix)
             base_props["node_version"] = "3@26.13.0" if stackswitch else "2@18.8.0"
@@ -2131,7 +2138,9 @@ def enabled(low_capacity_hosts, project, go_branch_short, builder_type, known_is
         return False, PRESUBMIT.DISABLED, False, [], 0
 
     # Filter out new ports on old release branches.
-    # Nothing to do here at this time.
+    if arch == "wasm32" and go_branch_short in ["go1.26", "go1.27"]:
+        # GOARCH=wasm32 is new in Go 1.28. See go.dev/issue/63131.
+        return False, PRESUBMIT.DISABLED, False, [], 0
 
     # TODO(golang/go#71558): pkgsite's compose.yaml currently uses a pinned
     # GO_VERSION from deploy-env.yaml rather than the builder's Go toolchain.
