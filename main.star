@@ -2172,7 +2172,7 @@ def enabled(low_capacity_hosts, project, go_branch_short, builder_type, known_is
         fail("unhandled SPECIAL project: %s" % project)
     postsubmit = enable_types == None or any([x == "%s-%s" % (os, arch) for x in enable_types])
     presubmit = postsubmit  # Default to running in presubmit if and only if running in postsubmit.
-    presubmit = presubmit and not is_capacity_constrained(low_capacity_hosts, host_type)  # Capacity.
+    presubmit = presubmit and (host_type == "darwin-arm64_26" or not is_capacity_constrained(low_capacity_hosts, host_type))  # Capacity (except for one darwin-arm64 builder).
     presubmit = presubmit and not host_timeout_scale(host_type) > 1  # Speed.
     presubmit = presubmit and not ("longtest" in run_mods and "race" in run_mods)  # Speed.
     presubmit = presubmit and not known_issue_match  # Known issues.
