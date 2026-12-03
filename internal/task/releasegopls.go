@@ -811,7 +811,7 @@ func (r *ReleaseGoplsTasks) updateDependencyIfMinor(ctx *wf.TaskContext, reviewe
 	// settled.
 	const script = `cd gopls
 pwd
-go get -u all
+go get -u work
 go get github.com/fsnotify/fsnotify@v1.9.0
 go mod tidy
 go generate ./internal/licenses
