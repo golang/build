@@ -97,7 +97,7 @@ var prodImageConfig = map[*swarmingConfig][]imageConfig{
 			Key:      "secret:symbolic-datum-552/darwin-arm64-14-key",
 			Image:    "edbf519386cb968127d9e682ac5bbc9ca9fbc9b8e8657bade9488089bb842405",
 			Profile:  macservice.APPLE_SILICON_M4_MINI_PRO_HALF_VM,
-			Count:    15,
+			Count:    13,
 		},
 		{
 			Hostname: "darwin-arm64-15",
