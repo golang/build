@@ -377,11 +377,12 @@ func (r *ReleaseGoplsTasks) verifyGoplsInstallation(ctx *wf.TaskContext, version
 $(go env GOPATH)/bin/gopls version &> version.log
 echo -n "package main
 
+const a = 2
+
 func main () {
-	const a = 2
 	b := a
 }" > main.go
-$(go env GOPATH)/bin/gopls references -d main.go:4:8 &> smoke.log
+$(go env GOPATH)/bin/gopls references -d main.a &> smoke.log
 `
 
 	ctx.Printf("verify gopls with version %s\n", version)
