@@ -790,6 +790,11 @@ func TestShouldRunDistTest(t *testing.T) {
 }
 
 func TestSlowBotAliases(t *testing.T) {
+	if migration.StopAllLegacyBuilders {
+		t.Log("nothing to test since all legacy builders are stopped")
+		return
+	}
+
 	for term, name := range slowBotAliases {
 		if name == "" {
 			// Empty string means known missing builder.
