@@ -101,8 +101,9 @@ type ImageHashes struct {
 type MachineProfile string
 
 const (
-	V1_MEDIUM_VM           MachineProfile = "V1_MEDIUM_VM"           // 4 cores, 16GB RAM
-	V1_MEDIUM_HIGH_CORE_VM MachineProfile = "V1_MEDIUM_HIGH_CORE_VM" // 8 cores, 16GB RAM
+	V1_MEDIUM_VM                      MachineProfile = "V1_MEDIUM_VM"                      // 4 cores, 16GB RAM
+	V1_MEDIUM_HIGH_CORE_VM            MachineProfile = "V1_MEDIUM_HIGH_CORE_VM"            // 8 cores, 16GB RAM
+	APPLE_SILICON_M4_MINI_PRO_HALF_VM MachineProfile = "APPLE_SILICON_M4_MINI_PRO_HALF_VM" // 7 cores, 32GB RAM
 )
 
 type NetworkAccessLevel string

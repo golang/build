@@ -92,13 +92,12 @@ var prodImageConfig = map[*swarmingConfig][]imageConfig{
 		},
 		// arm64
 		{
-			Hostname:   "darwin-arm64-14",
-			Cert:       "secret:symbolic-datum-552/darwin-arm64-14-cert",
-			Key:        "secret:symbolic-datum-552/darwin-arm64-14-key",
-			Image:      "edbf519386cb968127d9e682ac5bbc9ca9fbc9b8e8657bade9488089bb842405",
-			Profile:    macservice.V1_MEDIUM_HIGH_CORE_VM,
-			VMHostTags: []macservice.VMHostTag{macservice.MINI_M4_2024}, // measured on 2026-11-30 to be faster than accepting the default
-			Count:      13,
+			Hostname: "darwin-arm64-14",
+			Cert:     "secret:symbolic-datum-552/darwin-arm64-14-cert",
+			Key:      "secret:symbolic-datum-552/darwin-arm64-14-key",
+			Image:    "edbf519386cb968127d9e682ac5bbc9ca9fbc9b8e8657bade9488089bb842405",
+			Profile:  macservice.APPLE_SILICON_M4_MINI_PRO_HALF_VM,
+			Count:    15,
 		},
 		{
 			Hostname: "darwin-arm64-15",
@@ -145,13 +144,12 @@ var prodImageConfig = map[*swarmingConfig][]imageConfig{
 		},
 		// arm64
 		{
-			Hostname:   "darwin-arm64-14-security",
-			Cert:       "secret:symbolic-datum-552/darwin-arm64-14-security-cert",
-			Key:        "secret:symbolic-datum-552/darwin-arm64-14-security-key",
-			Image:      "edbf519386cb968127d9e682ac5bbc9ca9fbc9b8e8657bade9488089bb842405",
-			Profile:    macservice.V1_MEDIUM_HIGH_CORE_VM,
-			VMHostTags: []macservice.VMHostTag{macservice.MINI_M4_2024}, // measured on 2026-11-30 to be faster than accepting the default
-			Count:      7,
+			Hostname: "darwin-arm64-14-security",
+			Cert:     "secret:symbolic-datum-552/darwin-arm64-14-security-cert",
+			Key:      "secret:symbolic-datum-552/darwin-arm64-14-security-key",
+			Image:    "edbf519386cb968127d9e682ac5bbc9ca9fbc9b8e8657bade9488089bb842405",
+			Profile:  macservice.APPLE_SILICON_M4_MINI_PRO_HALF_VM,
+			Count:    7,
 		},
 		{
 			Hostname: "darwin-arm64-15-security",
