@@ -2137,6 +2137,11 @@ def enabled(low_capacity_hosts, project, go_branch_short, builder_type, known_is
         # Go 1.26 is last to support macOS 12. See go.dev/issue/75836.
         return False, PRESUBMIT.DISABLED, False, [], 0
 
+    # Filter out new OS versions from old branches.
+    if os == "freebsd" and suffix >= "15" and go_branch_short in ["go1.26"]:
+        # Go 1.27 is first to support FreeBSD 15. See go.dev/issue/77411.
+        return False, PRESUBMIT.DISABLED, False, [], 0
+
     # Filter out new ports on old release branches.
     if arch == "wasm32" and go_branch_short in ["go1.26", "go1.27"]:
         # GOARCH=wasm32 is new in Go 1.28. See go.dev/issue/63131.
