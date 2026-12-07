@@ -10,10 +10,10 @@ IMAGE_STAGING := gcr.io/go-dashboard-dev/influx
 IMAGE_PROD := gcr.io/$(GCP_PROJECT_PROD)/influx
 
 docker-prod:
-	docker build --force-rm -f Dockerfile --tag=$(IMAGE_PROD):$(VERSION) ..
+	docker build --force-rm -f Dockerfile --tag=$(IMAGE_PROD):$(VERSION) ../..
 	docker tag $(IMAGE_PROD):$(VERSION) $(IMAGE_PROD):$(MUTABLE_VERSION)
 docker-staging:
-	docker build --force-rm -f Dockerfile --tag=$(IMAGE_STAGING):$(VERSION) ..
+	docker build --force-rm -f Dockerfile --tag=$(IMAGE_STAGING):$(VERSION) ../..
 	docker tag $(IMAGE_STAGING):$(VERSION) $(IMAGE_STAGING):$(MUTABLE_VERSION)
 
 push-prod:
