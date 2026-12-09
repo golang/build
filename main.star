@@ -587,8 +587,6 @@ KNOWN_ISSUE_BUILDER_TYPES = {
     "linux-mipsle": known_issue(issue_number = 67304, hide_from_presubmit = False),
     "freebsd-riscv64": known_issue(issue_number = 73568, hide_from_presubmit = False),
     "openbsd-riscv64": known_issue(issue_number = 73569, hide_from_presubmit = False),
-    "js-wasm-stackswitch": known_issue(issue_number = 81963, hide_from_presubmit = False),
-    "wasip1-wasm_wasmtime-stackswitch": known_issue(issue_number = 81963, hide_from_presubmit = False),
 
     # The known issue for these builder types tracks the work of starting to add them.
     # Skip the builder definitions for x/ repos to reduce noise.
