@@ -182,8 +182,6 @@ windows-arm64   windows    arm64      (cross-compiled via distpack)
 
 Targets for release 1.28
 ================================================================================
-aix-ppc64       aix        ppc64      (cross-compiled via distpack)
-
 darwin-amd64    darwin     amd64      (cross-compiled via distpack)
 	First class port, Minimum macOS version is 13
 

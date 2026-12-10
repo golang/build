@@ -1,4 +1,3 @@
-aix/ppc64
 android/386
 android/amd64
 android/arm
@@ -42,6 +41,7 @@ plan9/amd64
 plan9/arm
 solaris/amd64
 wasip1/wasm
+wasip1/wasm32
 windows/386
 windows/amd64
 windows/arm64
