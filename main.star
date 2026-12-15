@@ -678,14 +678,44 @@ PRIORITY = struct(
 
 # The try bucket will include builders which work on pre-commit or pre-review
 # code.
-PUBLIC_TRY_ENV = define_environment("go", "chromium-swarm", "try", "coordinator-builder", "public-worker-builder", True, LOW_CAPACITY_HOSTS, KNOWN_ISSUE_BUILDER_TYPES, priority = PRIORITY.PRESUBMIT)
+PUBLIC_TRY_ENV = define_environment(
+    gerrit_host = "go",
+    swarming_host = "chromium-swarm",
+    bucket = "try",
+    coordinator_sa = "coordinator-builder",
+    worker_sa = "public-worker-builder",
+    has_shared_pool = True,
+    low_capacity = LOW_CAPACITY_HOSTS,
+    known_issue = KNOWN_ISSUE_BUILDER_TYPES,
+    priority = PRIORITY.PRESUBMIT,
+)
 
 # The ci bucket will include builders which work on post-commit code.
-PUBLIC_CI_ENV = define_environment("go", "chromium-swarm", "ci", "coordinator-builder", "public-worker-builder", True, LOW_CAPACITY_HOSTS, KNOWN_ISSUE_BUILDER_TYPES, priority = PRIORITY.POSTSUBMIT)
+PUBLIC_CI_ENV = define_environment(
+    gerrit_host = "go",
+    swarming_host = "chromium-swarm",
+    bucket = "ci",
+    coordinator_sa = "coordinator-builder",
+    worker_sa = "public-worker-builder",
+    has_shared_pool = True,
+    low_capacity = LOW_CAPACITY_HOSTS,
+    known_issue = KNOWN_ISSUE_BUILDER_TYPES,
+    priority = PRIORITY.POSTSUBMIT,
+)
 
 # The security-try bucket is for builders that test unreviewed, embargoed
 # security fixes.
-SECURITY_TRY_ENV = define_environment("go-internal", "chrome-swarming", "security-try", "security-coordinator-builder", "security-worker-builder", False, LOW_CAPACITY_HOSTS, SECURITY_KNOWN_ISSUE_BUILDER_TYPES, priority = PRIORITY.PRESUBMIT)
+SECURITY_TRY_ENV = define_environment(
+    gerrit_host = "go-internal",
+    swarming_host = "chrome-swarming",
+    bucket = "security-try",
+    coordinator_sa = "security-coordinator-builder",
+    worker_sa = "security-worker-builder",
+    has_shared_pool = False,
+    low_capacity = LOW_CAPACITY_HOSTS,
+    known_issue = KNOWN_ISSUE_BUILDER_TYPES,
+    priority = PRIORITY.PRESUBMIT,
+)
 
 def define_public_shadow_buckets(env):
     if env.swarming_host != "chromium-swarm.appspot.com":
