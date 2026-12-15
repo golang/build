@@ -482,6 +482,7 @@ BUILDER_TYPES = [
     "linux-amd64-ssacheck",
     "linux-amd64-staticlockranking",
     "linux-amd64-tiplang",
+    "linux-amd64-vetfiles",
     "linux-amd64_c2s16-perf_pgo_vs_oldest_stable",
     "linux-amd64_c2s16-perf_pgo_vs_oldest_stable-goamd64v3",
     "linux-amd64_c2s16-perf_vs_gopls_0_11",
@@ -1293,6 +1294,17 @@ RUN_MODS = {
             for proj, typ in PROJECTS.items()
             if proj != "go" and typ != PT.SPECIAL
         ], go_branches = ["gotip"]),
+    ),
+
+    # Build and test with GOEXPERIMENT=vetfiles.
+    #
+    # This is a Go 1.28 experiment for custom analysis in
+    # go test, configured by go.vet files.
+    # We hope to make it the only behavior of Go 1.29.
+    # It is enabled only in postsubmit for the main Go repo at tip.
+    "vetfiles": make_run_mod(
+        add_env = {"GOEXPERIMENT": "vetfiles"},
+        enabled = define_for_postsubmit(["go"], ["gotip"]),
     ),
 }
 
