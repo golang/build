@@ -210,9 +210,10 @@ luci.binding(
     ],
 )
 
-def define_environment(gerrit_host, swarming_host, bucket, coordinator_sa, worker_sa, has_shared_pool, low_capacity, known_issue, priority = None):
+def define_environment(gerrit_host, swarming_host, bucket, coordinator_sa, worker_sa, has_shared_pool, low_capacity, known_issue, priority = None, perf_host = None):
     return struct(
         gerrit_host = gerrit_host,
+        perf_host = perf_host,
         swarming_host = swarming_host + ".appspot.com",
         bucket = bucket,
         worker_bucket = bucket + "-workers",
@@ -680,6 +681,7 @@ PRIORITY = struct(
 # code.
 PUBLIC_TRY_ENV = define_environment(
     gerrit_host = "go",
+    perf_host = "https://perfdata.golang.org",
     swarming_host = "chromium-swarm",
     bucket = "try",
     coordinator_sa = "coordinator-builder",
@@ -693,6 +695,7 @@ PUBLIC_TRY_ENV = define_environment(
 # The ci bucket will include builders which work on post-commit code.
 PUBLIC_CI_ENV = define_environment(
     gerrit_host = "go",
+    perf_host = "https://perfdata.golang.org",
     swarming_host = "chromium-swarm",
     bucket = "ci",
     coordinator_sa = "coordinator-builder",
@@ -2074,6 +2077,12 @@ def define_allmode_builder(env, name, builder_type, base_props, base_dims, emit_
     )
 
 def define_perfmode_builder(env, name, builder_type, base_props, base_dims, emit_builder):
+    perf_mode = dict(base_props["perf_mode"])
+    if env.perf_host != None:
+        perf_mode.update({
+            "perf_host": env.perf_host,
+        })
+
     # Create an "PERF" mode builder which runs benchmarks. Its operation is somewhat
     # special, usually involving checking out two copies of a repository and possibly
     # a third containing benchmarks.
@@ -2083,6 +2092,7 @@ def define_perfmode_builder(env, name, builder_type, base_props, base_dims, emit
     perf_props = dict(base_props)
     perf_props.update({
         "mode": GOLANGBUILD_MODES["PERF"],
+        "perf_mode": perf_mode,
     })
     perf_dims = dict(base_dims)
     timeout = 12 * time.hour
