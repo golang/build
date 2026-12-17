@@ -16,6 +16,7 @@ import (
 	"go/build"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -23,6 +24,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -460,9 +462,11 @@ func testSecurity(t *testing.T, mergeFixes bool) {
 	securityFix1 := map[string]string{"security.txt": "This file makes us secure"}
 	securityFix2 := map[string]string{"security2.txt": "This file makes us more secure"}
 	securityFix3 := map[string]string{"security3.txt": "This file makes us even more secure"}
-	privateRepo.Branch("internal-release-branch.go1.26.1", privateRepo.Commit(securityFix1))
-	privateRepo.CommitOnBranch("internal-release-branch.go1.26.1", securityFix2)
-	privateRepo.CommitOnBranch("internal-release-branch.go1.26.1", securityFix3)
+	privateRepo.Branch("internal-release-branch.go1.26.1", privateRepo.History()[0])
+	for i, fix := range []map[string]string{securityFix1, securityFix2, securityFix3} {
+		privateRepo.CommitOnBranchWithMessage("internal-release-branch.go1.26.1",
+			fmt.Sprintf("security fix %d\n\nChange-Id: I%040d", i+1, i+1), fix)
+	}
 	privateGerrit := task.NewFakeGerrit(t, privateRepo)
 	deps.buildBucket.GerritURL = privateGerrit.GerritURL()
 	deps.buildBucket.Projects = []string{"go-private"}
@@ -470,11 +474,20 @@ func testSecurity(t *testing.T, mergeFixes bool) {
 	deps.buildTasks.PrivateGerritProject = "go-private"
 	deps.buildTasks.GerritHTTPClient = task.GerritHTTPClient(deps.gerrit.FakeGerrit, privateGerrit)
 
+	wd := workflow.New(workflow.ACL{})
+	v := addSingleReleaseWorkflow(deps.buildTasks, deps.milestoneTasks, deps.versionTasks, wd, 26, task.KindMinor, workflow.Slice[string]())
+	workflow.Output(wd, "Published Go version", v)
+
+	w := workflowtest.Start(t, wd, map[string]any{
+		"Targets to skip testing (or 'all') (optional)": []string{"js-wasm"},
+	})
+	topic := task.SecurityTopic(&workflow.TaskContext{WorkflowID: w.ID}, "go", "release-branch.go1.26", "public")
+
 	// Set up the fake CL receival and submission process.
-	deps.goRepo.SetHook("pre-receive", `#!/bin/bash -eu
+	deps.goRepo.SetHook("pre-receive", fmt.Sprintf(`#!/bin/bash -eu
 read old new refname
 case "$refname $old" in
-"refs/for/release-branch.go1.26%l=Auto-Submit+1,l=TryBot-Bypass+1 0000000000000000000000000000000000000000")
+"refs/for/release-branch.go1.26%%topic=%s,l=Auto-Submit+1,l=TryBot-Bypass+1 0000000000000000000000000000000000000000")
 	echo "Processing changes: refs: 1, new: 3, done"
 	echo
 	echo "SUCCESS"
@@ -489,34 +502,42 @@ case "$refname $old" in
 	exit 1
 	;;
 esac
-`)
+`, topic))
+	for i, num := range []int{123, 456, 789} {
+		key := fmt.Sprintf("go~%d", num)
+		deps.gerrit.AddChange("go", key, &gerrit.ChangeInfo{
+			ID:           key,
+			ChangeID:     fmt.Sprintf("I%040d", i+1),
+			ChangeNumber: num,
+			Branch:       "release-branch.go1.26",
+			Status:       "NEW",
+			Topic:        topic,
+		}, "")
+	}
+	pushed := filepath.Join(t.TempDir(), "pushed")
+	deps.buildTasks.GerritClient = &securityPublishedGerrit{reviewerCheckGerrit: deps.gerrit, pushed: pushed}
+	deps.goRepo.SetHook("post-receive", fmt.Sprintf("#!/bin/bash -eu\ntouch %q\n", pushed))
 	if mergeFixes {
-		deps.goRepo.SetHook("post-receive", `#!/bin/bash -eu
+		deps.goRepo.SetHook("post-receive", fmt.Sprintf(`#!/bin/bash -eu
 read old new refname
 case "$refname $old" in
-"refs/for/release-branch.go1.26%l=Auto-Submit+1,l=TryBot-Bypass+1 0000000000000000000000000000000000000000")
+"refs/for/release-branch.go1.26%%topic=%s,l=Auto-Submit+1,l=TryBot-Bypass+1 0000000000000000000000000000000000000000")
 	git update-ref -d "$refname"
 	git update-ref refs/heads/release-branch.go1.26 "$new"
+	touch %q
 	;;
 *)
 	echo "unexpected input $@"
 	exit 1
 	;;
 esac
-`)
+`, topic, pushed))
 	}
 	deps.gerrit.ConsiderChangeSubmitted(deps.goRepo, "go~123")
 	deps.gerrit.ConsiderChangeSubmitted(deps.goRepo, "go~456")
 	deps.gerrit.ConsiderChangeSubmitted(deps.goRepo, "go~789")
 
 	// Run the release.
-	wd := workflow.New(workflow.ACL{})
-	v := addSingleReleaseWorkflow(deps.buildTasks, deps.milestoneTasks, deps.versionTasks, wd, 26, task.KindMinor, workflow.Slice[string]())
-	workflow.Output(wd, "Published Go version", v)
-
-	w := workflowtest.Start(t, wd, map[string]any{
-		"Targets to skip testing (or 'all') (optional)": []string{"js-wasm"},
-	})
 
 	if mergeFixes {
 		workflowtest.Run(t, deps.ctx, w, nil)
@@ -623,20 +644,20 @@ security_patches:
 	if withPrivatePatches {
 		privGerrit.AddChange("go", "1234", &gerrit.ChangeInfo{
 			ID:           "1234",
-			ChangeID:     "1234",
+			ChangeID:     "I0000000000000000000000000000000000000001",
 			ChangeNumber: 1234,
 			Branch:       "public",
 			Submittable:  true,
 			Mergeable:    true,
-		}, "crypto/tls: fix something")
+		}, "crypto/tls: fix something\n\nChange-Id: I0000000000000000000000000000000000000001")
 		privGerrit.AddChange("go", "5678", &gerrit.ChangeInfo{
 			ID:           "5678",
-			ChangeID:     "5678",
+			ChangeID:     "I0000000000000000000000000000000000000002",
 			ChangeNumber: 5678,
 			Branch:       "public",
 			Submittable:  true,
 			Mergeable:    true,
-		}, "cmd/compile: fix something else")
+		}, "cmd/compile: fix something else\n\nChange-Id: I0000000000000000000000000000000000000002")
 	}
 
 	deps.buildTasks.PrivateGerritClient = privGerrit
@@ -665,8 +686,8 @@ func coalesceBackports() task.BackportManifest {
 }
 
 func seedRiders(g *task.FakeGerrit) {
-	g.AddChange("go", "1234", nil, "crypto/tls: fix something\n\nFixes CVE-1985-0703\nFor golang/go#70001")
-	g.AddChange("go", "5678", nil, "cmd/compile: fix something else\n\nFixes CVE-1985-0703\nFor golang/go#70001")
+	g.AddChange("go", "1234", nil, "crypto/tls: fix something\n\nFixes CVE-1985-0703\nFor golang/go#70001\n\nChange-Id: I0000000000000000000000000000000000000001")
+	g.AddChange("go", "5678", nil, "cmd/compile: fix something else\n\nFixes CVE-1985-0703\nFor golang/go#70001\n\nChange-Id: I0000000000000000000000000000000000000002")
 }
 
 func approveSecurityCLsOnly(ctx *workflow.TaskContext) error {
@@ -917,27 +938,33 @@ func TestMinorReleaseSecurityCoalesceCherryPickConflict(t *testing.T) {
 
 		privGerrit.AddChange("go", "1234", &gerrit.ChangeInfo{
 			ID:                   "1234",
-			ChangeID:             "1234",
+			ChangeID:             "I0000000000000000000000000000000000000001",
 			ChangeNumber:         1234,
 			Branch:               "public",
 			Submittable:          true,
 			Mergeable:            true,
-			ContainsGitConflicts: true,
-		}, "crypto/tls: fix something")
+			ContainsGitConflicts: false,
+		}, "crypto/tls: fix something\n\nChange-Id: I0000000000000000000000000000000000000001")
 		privGerrit.AddChange("go", "5678", &gerrit.ChangeInfo{
 			ID:                   "5678",
-			ChangeID:             "5678",
+			ChangeID:             "I0000000000000000000000000000000000000002",
 			ChangeNumber:         5678,
 			Branch:               "public",
 			Submittable:          true,
 			Mergeable:            true,
-			ContainsGitConflicts: true,
-		}, "cmd/compile: fix something else")
+			ContainsGitConflicts: false,
+		}, "cmd/compile: fix something else\n\nChange-Id: I0000000000000000000000000000000000000002")
 
+		deps.buildTasks.PrivateGerritClient = &conflictingCherryPickGerrit{FakeGerrit: privGerrit}
 		deps.buildTasks.ApproveAction = approveSecurityCLsOnly
 
 		cherryPicksOf := func(num string) []*gerrit.ChangeInfo {
-			existing, err := privGerrit.QueryChanges(deps.ctx, "change:"+num)
+			original, err := privGerrit.GetChange(deps.ctx, num)
+			if err != nil {
+				t.Error(err)
+				return nil
+			}
+			existing, err := privGerrit.QueryChanges(deps.ctx, "change:"+original.ChangeID)
 			if err != nil {
 				t.Errorf("QueryChanges(%s): %v", num, err)
 				return nil
@@ -953,14 +980,21 @@ func TestMinorReleaseSecurityCoalesceCherryPickConflict(t *testing.T) {
 
 		tracker := &taskStartTracker{Listener: &workflowtest.VerboseListener{T: t}}
 		var resolved atomic.Int32
+		workerCtx, stopWorker := context.WithCancel(deps.ctx)
+		workerDone := make(chan struct{})
+		defer func() { stopWorker(); <-workerDone }()
 		go func() {
+			defer close(workerDone)
 			for {
 				if _, started := tracker.started.Load("Submit cherry-picks"); started {
 					break
 				}
-				time.Sleep(time.Second)
+				select {
+				case <-workerCtx.Done():
+					return
+				case <-time.After(time.Second):
+				}
 			}
-			time.Sleep(time.Hour)
 			for _, num := range []string{"1234", "5678"} {
 				cps := cherryPicksOf(num)
 				if len(cps) != 2 {
@@ -973,6 +1007,10 @@ func TestMinorReleaseSecurityCoalesceCherryPickConflict(t *testing.T) {
 					fixed := *cp
 					fixed.ContainsGitConflicts = false
 					fixed.Submittable = true
+					fixed.Revisions = maps.Clone(cp.Revisions)
+					rev := fixed.Revisions[fixed.CurrentRevision]
+					rev.Conflicts = nil
+					fixed.Revisions[fixed.CurrentRevision] = rev
 					privGerrit.AddChange("go", cp.ID, &fixed, "")
 					resolved.Add(1)
 				}
@@ -1049,7 +1087,11 @@ func TestRestartInternalBranchesMergedCherryPicks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("first createInternalReleaseBranches: %v", err)
 		}
-		cps, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, branches, cls, coalesceBackports())
+		plan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cps, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, branches, plan, coalesceBackports())
 		if err != nil {
 			t.Fatalf("first createSecurityCherryPicks: %v", err)
 		}
@@ -1073,14 +1115,18 @@ func TestRestartInternalBranchesMergedCherryPicks(t *testing.T) {
 		if len(branches2) != len(branches) {
 			t.Fatalf("branch count mismatch: first=%d, restart=%d", len(branches), len(branches2))
 		}
-		cps2, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, branches2, cls, coalesceBackports())
+		restartPlan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cps2, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, branches2, restartPlan, coalesceBackports())
 		if err != nil {
 			t.Fatalf("restart createSecurityCherryPicks with merged CPs: %v", err)
 		}
-		if got, want := len(cps2), len(cls[0].Changes)*len(branches); got != want {
+		if got, want := len(slices.Concat(cps2...)), len(cls[0].Changes)*len(branches); got != want {
 			t.Fatalf("restart cherry-picks: got %d, want %d", got, want)
 		}
-		for _, cp := range cps2 {
+		for _, cp := range slices.Concat(cps2...) {
 			if cp.Status != gerrit.ChangeStatusMerged {
 				t.Errorf("restart cherry-pick CL %d status = %q, want %q", cp.ChangeNumber, cp.Status, gerrit.ChangeStatusMerged)
 			}
@@ -1216,6 +1262,7 @@ func TestPublicizeIdempotent(t *testing.T) {
 			ChangeNumber: 9001,
 			Branch:       "release-branch.go1.26",
 			Status:       "NEW",
+			Topic:        task.SecurityTopic(taskCtx, "go", "release-branch.go1.26", "public"),
 		}, "crypto/tls: fix vuln")
 		pubGerrit.AddChange("go", "pub-2", &gerrit.ChangeInfo{
 			ID:           "pub-2",
@@ -1223,6 +1270,7 @@ func TestPublicizeIdempotent(t *testing.T) {
 			ChangeNumber: 9002,
 			Branch:       "release-branch.go1.26",
 			Status:       "NEW",
+			Topic:        task.SecurityTopic(taskCtx, "go", "release-branch.go1.26", "public"),
 		}, "cmd/compile: fix another vuln")
 
 		cls, err := build.publicizePrivateSecurityCLs(taskCtx,
@@ -1697,6 +1745,20 @@ func checkZip(t *testing.T, client *http.Client, dlURL string, files map[string]
 	})
 }
 
+type securityPublishedGerrit struct {
+	*reviewerCheckGerrit
+	pushed string
+}
+
+func (g *securityPublishedGerrit) QueryChanges(ctx context.Context, query string) ([]*gerrit.ChangeInfo, error) {
+	if _, err := os.Stat(g.pushed); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	return g.FakeGerrit.QueryChanges(ctx, query)
+}
+
 type reviewerCheckGerrit struct {
 	wantReviewers []string
 	*task.FakeGerrit
@@ -1775,12 +1837,16 @@ func TestCreateInternalReleaseBranchesOpenCherryPicks(t *testing.T) {
 			t.Fatal("first run created no internal release branches")
 		}
 
-		freshCPs, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, branches, cls, coalesceBackports())
+		plan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		freshCPs, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, branches, plan, coalesceBackports())
 		if err != nil {
 			t.Fatalf("createSecurityCherryPicks: %v", err)
 		}
 		wantCPCount := len(cls[0].Changes) * len(branches)
-		if got := len(freshCPs); got != wantCPCount {
+		if got := len(slices.Concat(freshCPs...)); got != wantCPCount {
 			t.Fatalf("fresh cherry-picks: got %d, want %d", got, wantCPCount)
 		}
 
@@ -1811,19 +1877,23 @@ func TestCreateInternalReleaseBranchesOpenCherryPicks(t *testing.T) {
 			}
 		}
 
-		restartCPs, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, branches2, cls, coalesceBackports())
+		restartPlan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restartCPs, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, branches2, restartPlan, coalesceBackports())
 		if err != nil {
 			t.Fatalf("restart createSecurityCherryPicks: %v", err)
 		}
-		if got := len(restartCPs); got != wantCPCount {
+		if got := len(slices.Concat(restartCPs...)); got != wantCPCount {
 			t.Fatalf("restart cherry-picks: got %d, want %d", got, wantCPCount)
 		}
 
 		freshNums := map[int]bool{}
-		for _, cp := range freshCPs {
+		for _, cp := range slices.Concat(freshCPs...) {
 			freshNums[cp.ChangeNumber] = true
 		}
-		for _, cp := range restartCPs {
+		for _, cp := range slices.Concat(restartCPs...) {
 			if !freshNums[cp.ChangeNumber] {
 				t.Errorf("restart returned unknown cherry-pick CL %d; want reuse of existing CL", cp.ChangeNumber)
 			}
@@ -1866,21 +1936,26 @@ func TestCreateSecurityCherryPicksPartialDedup(t *testing.T) {
 			Submittable:  true,
 			Mergeable:    true,
 			Status:       "NEW",
+			Topic:        task.SecurityTopic(taskCtx, "go", firstBranch, strconv.Itoa(cls[0].Changes[0].ChangeNumber)),
 		}
 		privGerrit.AddChange("go", "pre-cp-1", preseeded, "preseeded cherry-pick")
 
-		cps, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, releaseBranches, cls, coalesceBackports())
+		plan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cps, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, releaseBranches, plan, coalesceBackports())
 		if err != nil {
 			t.Fatalf("partial createSecurityCherryPicks: %v", err)
 		}
 		wantCount := len(cls[0].Changes) * len(releaseBranches)
-		if got := len(cps); got != wantCount {
+		if got := len(slices.Concat(cps...)); got != wantCount {
 			t.Fatalf("partial cherry-picks: got %d, want %d", got, wantCount)
 		}
 
 		// The preseeded cherry-pick must be reused (its ChangeNumber is 9999).
 		found := false
-		for _, cp := range cps {
+		for _, cp := range slices.Concat(cps...) {
 			if cp.ChangeNumber == 9999 {
 				found = true
 				break
@@ -2215,14 +2290,18 @@ func TestMoveAndRebasePrivateChanges(t *testing.T) {
 			t.Fatalf("createSecurityCheckpoint: %v", err)
 		}
 
-		moved, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, cls)
+		plan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		moved, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, plan)
 		if err != nil {
 			t.Fatalf("moveAndRebasePrivateChanges: %v", err)
 		}
-		if len(moved[0].Changes) != len(cls[0].Changes) {
-			t.Fatalf("got %d CLs, want %d", len(moved[0].Changes), len(cls[0].Changes))
+		if len(slices.Concat(moved...)) != len(cls[0].Changes) {
+			t.Fatalf("got %d CLs, want %d", len(slices.Concat(moved...)), len(cls[0].Changes))
 		}
-		for _, ci := range moved[0].Changes {
+		for _, ci := range slices.Concat(moved...) {
 			if ci.Branch != checkpoint.Branch {
 				t.Errorf("CL %d branch = %q, want %q", ci.ChangeNumber, ci.Branch, checkpoint.Branch)
 			}
@@ -2245,12 +2324,16 @@ func TestMoveAndRebasePrivateChanges(t *testing.T) {
 			ci.Branch = checkpoint.Branch
 		}
 
-		moved, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, cls)
+		plan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		moved, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, plan)
 		if err != nil {
 			t.Fatalf("moveAndRebasePrivateChanges on already-moved CLs: %v", err)
 		}
-		if len(moved[0].Changes) != len(cls[0].Changes) {
-			t.Fatalf("got %d CLs, want %d", len(moved[0].Changes), len(cls[0].Changes))
+		if len(slices.Concat(moved...)) != len(cls[0].Changes) {
+			t.Fatalf("got %d CLs, want %d", len(slices.Concat(moved...)), len(cls[0].Changes))
 		}
 	})
 
@@ -2263,19 +2346,29 @@ func TestMoveAndRebasePrivateChanges(t *testing.T) {
 			t.Fatalf("createSecurityCheckpoint: %v", err)
 		}
 
-		// Simulate CL 1234 having already been merged by a prior run,
-		// so moveAndRebasePrivateChanges sees it as merged and tolerates the 409.
-		cls[0].Changes[0].Status = gerrit.ChangeStatusMerged
-		cls[0].Changes[0].Submittable = false
+		plan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-		moved, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, cls)
+		// Simulate CL 1234 being merged after planning,
+		// so MoveAndRebaseAll sees it as merged and skips it.
+		err = privGerrit.UpdateChange("1234", func(ci *gerrit.ChangeInfo) {
+			ci.Status = gerrit.ChangeStatusMerged
+			ci.Submittable = false
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		moved, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, plan)
 		if err != nil {
 			t.Fatalf("moveAndRebasePrivateChanges with merged CL: %v", err)
 		}
-		if len(moved[0].Changes) != len(cls[0].Changes) {
-			t.Fatalf("got %d CLs, want %d", len(moved[0].Changes), len(cls[0].Changes))
+		if len(slices.Concat(moved...)) != len(cls[0].Changes) {
+			t.Fatalf("got %d CLs, want %d", len(slices.Concat(moved...)), len(cls[0].Changes))
 		}
-		for _, ci := range moved[0].Changes {
+		for _, ci := range slices.Concat(moved...) {
 			if ci.ChangeNumber == 1234 && ci.Status != gerrit.ChangeStatusMerged {
 				t.Errorf("merged CL 1234 status = %q, want %q", ci.Status, gerrit.ChangeStatusMerged)
 			}
@@ -2299,11 +2392,15 @@ func TestMoveAndRebasePrivateChanges(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		moved, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, cls)
+		plan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := moved[1].Changes[0].Branch; got != checkpoint.Branch {
+		moved, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := moved[2][0].Branch; got != checkpoint.Branch {
 			t.Errorf("manual CL 9000 branch = %q, want %q", got, checkpoint.Branch)
 		}
 		after, err := privGerrit.GetCommitMessage(deps.ctx, "9000")
@@ -2313,7 +2410,7 @@ func TestMoveAndRebasePrivateChanges(t *testing.T) {
 		if after != before {
 			t.Errorf("manual CL 9000 commit message was rewritten:\n%s", after)
 		}
-		for _, ci := range moved[0].Changes {
+		for _, ci := range slices.Concat(moved[:len(cls[0].Changes)]...) {
 			cm, err := privGerrit.GetCommitMessage(deps.ctx, ci.ID)
 			if err != nil {
 				t.Fatal(err)
@@ -2325,29 +2422,172 @@ func TestMoveAndRebasePrivateChanges(t *testing.T) {
 	})
 }
 
+func securityStackPlan(t *testing.T, ctx *workflow.TaskContext, g *task.FakeGerrit, patches []*task.PatchChanges) task.SecurityPlan {
+	t.Helper()
+	parent, err := g.GetChange(ctx, "1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := g.GetChange(ctx, "5678")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Revisions[child.CurrentRevision].Commit.Parents = []gerrit.CommitInfo{{CommitID: parent.CurrentRevision}}
+	independent := &gerrit.ChangeInfo{
+		ID: "9999", ChangeID: "I0000000000000000000000000000000000000003", ChangeNumber: 9999,
+		Branch: "public", Status: "NEW", Submittable: true,
+	}
+	g.AddChange("go", independent.ID, independent, "net/http: independent fix\n\nFixes CVE-1985-0703\nFor golang/go#70001\n\nChange-Id: "+independent.ChangeID)
+	patches[0].Changes = append(patches[0].Changes, independent)
+	plan, err := task.PlanPrivateChanges(ctx, g, patches)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var numbers [][]int
+	for _, chain := range plan.Chains {
+		var nums []int
+		for _, change := range chain.Changes {
+			nums = append(nums, change.Change.ChangeNumber)
+		}
+		numbers = append(numbers, nums)
+	}
+	if diff := cmp.Diff([][]int{{1234, 5678}, {9999}}, numbers); diff != "" {
+		t.Fatalf("planned chains (-want +got):\n%s", diff)
+	}
+	return plan
+}
+
 func TestSubmitPrivateChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := &workflow.TaskContext{Context: context.Background(), Logger: &workflowtest.Logger{T: t}}
+		for _, chains := range [][][]*gerrit.ChangeInfo{nil, {}, {nil, {}}} {
+			if err := task.SubmitChanges(ctx, nil, chains, false); err != nil {
+				t.Errorf("SubmitChanges(%v): %v", chains, err)
+			}
+		}
+	})
+
+	t.Run("owner_stack_upload_then_asynchronous_group", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			deps, privGerrit := newMinorCoalesceTestDeps(t, true)
+			taskCtx, bi, cls := mustSecuritySetup(t, deps, privGerrit)
+			plan := securityStackPlan(t, taskCtx, privGerrit, cls)
+			checkpoint, err := deps.buildTasks.createSecurityCheckpoint(taskCtx, bi, cls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prepared, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(prepared) != 2 || len(prepared[0]) != 2 || len(prepared[1]) != 1 {
+				t.Fatalf("prepared chains = %v, want a pair then a singleton", prepared)
+			}
+			if prepared[0][0].Topic == "" || prepared[0][0].Topic != prepared[0][1].Topic || prepared[0][0].Topic == prepared[1][0].Topic {
+				t.Fatalf("incorrect dependent/independent grouping: %v", prepared)
+			}
+			parentID, childID, independentID := prepared[0][0].ID, prepared[0][1].ID, prepared[1][0].ID
+			status := func(id string) string {
+				t.Helper()
+				ci, err := privGerrit.GetChange(taskCtx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return ci.Status
+			}
+			privGerrit.UpdateChange(parentID, func(ci *gerrit.ChangeInfo) { ci.CurrentRevision = "owner-parent" })
+			privGerrit.UpdateChange(childID, func(ci *gerrit.ChangeInfo) { ci.Submittable = false })
+			privGerrit.SubmitAsynchronously(parentID)
+			ctx, cancel := context.WithCancel(taskCtx.Context)
+			submitCtx := &workflow.TaskContext{Context: ctx, Logger: taskCtx.Logger}
+			done := make(chan struct{})
+			var submitErr error
+			go func() {
+				defer close(done)
+				submitErr = task.SubmitChanges(submitCtx, privGerrit, prepared, false)
+			}()
+			defer func() { cancel(); <-done }()
+			synctest.Wait()
+			if diff := cmp.Diff([]string{independentID}, privGerrit.Submissions()); diff != "" {
+				t.Errorf("submissions with blocked child (-want +got):\n%s", diff)
+			}
+			if status(parentID) == gerrit.ChangeStatusMerged || status(childID) == gerrit.ChangeStatusMerged {
+				t.Error("blocked chain had a member merged")
+			}
+			if status(independentID) != gerrit.ChangeStatusMerged {
+				t.Error("independent group did not progress")
+			}
+			privGerrit.UpdateChange(childID, func(ci *gerrit.ChangeInfo) {
+				ci.CurrentRevision = "owner-child"
+				ci.Submittable = true
+			})
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			if diff := cmp.Diff([]string{independentID, parentID}, privGerrit.Submissions()); diff != "" {
+				t.Fatalf("submissions after readiness (-want +got):\n%s", diff)
+			}
+			// Model an accepted asynchronous submit whose members become visible separately.
+			privGerrit.UpdateChange(parentID, func(ci *gerrit.ChangeInfo) {
+				ci.Status = gerrit.ChangeStatusMerged
+				ci.Submittable = false
+			})
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			select {
+			case <-done:
+				t.Fatalf("completed before child MERGED: %v", submitErr)
+			default:
+			}
+			privGerrit.UpdateChange(childID, func(ci *gerrit.ChangeInfo) {
+				ci.Status = gerrit.ChangeStatusMerged
+				ci.Submittable = false
+			})
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			select {
+			case <-done:
+			default:
+				t.Fatal("did not complete after all members MERGED")
+			}
+			if submitErr != nil {
+				t.Errorf("SubmitChanges: %v", submitErr)
+			}
+			if diff := cmp.Diff([]string{independentID, parentID}, privGerrit.Submissions()); diff != "" {
+				t.Errorf("submitted topic more than once (-want +got):\n%s", diff)
+			}
+		})
+	})
+
 	workflowtest.Subtest(t, "happy", func(t *testing.T) {
 		deps, privGerrit := newMinorCoalesceTestDeps(t, true)
 		taskCtx, bi, cls := mustSecuritySetup(t, deps, privGerrit)
 
+		plan := securityStackPlan(t, taskCtx, privGerrit, cls)
 		checkpoint, err := deps.buildTasks.createSecurityCheckpoint(taskCtx, bi, cls)
 		if err != nil {
 			t.Fatalf("createSecurityCheckpoint: %v", err)
 		}
 
-		cls, err = task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, cls)
+		prepared, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, plan)
 		if err != nil {
 			t.Fatalf("moveAndRebasePrivateChanges: %v", err)
 		}
 
-		submitted, err := task.SubmitPrivateChanges(taskCtx, privGerrit, "go", cls)
+		started := time.Now()
+		err = task.SubmitChanges(taskCtx, privGerrit, prepared, false)
 		if err != nil {
 			t.Fatalf("submitPrivateChanges: %v", err)
 		}
-		if len(submitted[0].Changes) != len(cls[0].Changes) {
-			t.Fatalf("got %d CLs, want %d", len(submitted[0].Changes), len(cls[0].Changes))
+		if elapsed := time.Since(started); elapsed != 0 {
+			t.Errorf("submission took %v of synthetic time, want all changes submitted in the first pass", elapsed)
 		}
-		for _, ci := range submitted[0].Changes {
+		if diff := cmp.Diff([]string{"1234", "9999"}, privGerrit.Submissions()); diff != "" {
+			t.Errorf("submissions (-want +got):\n%s", diff)
+		}
+		if len(slices.Concat(prepared...)) != len(cls[0].Changes) {
+			t.Fatalf("got %d CLs, want %d", len(slices.Concat(prepared...)), len(cls[0].Changes))
+		}
+		for _, ci := range slices.Concat(prepared...) {
 			if ci.Status != gerrit.ChangeStatusMerged {
 				t.Errorf("CL %d status = %q, want %q", ci.ChangeNumber, ci.Status, gerrit.ChangeStatusMerged)
 			}
@@ -2363,31 +2603,36 @@ func TestSubmitPrivateChanges(t *testing.T) {
 			t.Fatalf("createSecurityCheckpoint: %v", err)
 		}
 
-		cls, err = task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, cls)
+		plan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, plan)
 		if err != nil {
 			t.Fatalf("moveAndRebasePrivateChanges: %v", err)
 		}
 
 		// Simulate CL 1234 having been merged by a prior run. Update both the
-		// canonical state (via GetChange's returned pointer) and the local slice
-		// so submitPrivateChanges sees the CL as already merged.
-		merged1234, err := privGerrit.GetChange(deps.ctx, "1234")
+		// canonical state and the local slice so SubmitChanges sees the CL as
+		// already merged.
+		err = privGerrit.UpdateChange("1234", func(ci *gerrit.ChangeInfo) {
+			ci.Status = gerrit.ChangeStatusMerged
+			ci.Submittable = false
+		})
 		if err != nil {
-			t.Fatalf("GetChange(1234): %v", err)
+			t.Fatal(err)
 		}
-		merged1234.Status = gerrit.ChangeStatusMerged
-		merged1234.Submittable = false
-		cls[0].Changes[0].Status = gerrit.ChangeStatusMerged
-		cls[0].Changes[0].Submittable = false
+		prepared[0][0].Status = gerrit.ChangeStatusMerged
+		prepared[0][0].Submittable = false
 
-		submitted, err := task.SubmitPrivateChanges(taskCtx, privGerrit, "go", cls)
+		err = task.SubmitChanges(taskCtx, privGerrit, prepared, false)
 		if err != nil {
 			t.Fatalf("submitPrivateChanges with pre-merged CL: %v", err)
 		}
-		if len(submitted[0].Changes) != len(cls[0].Changes) {
-			t.Fatalf("got %d CLs, want %d", len(submitted[0].Changes), len(cls[0].Changes))
+		if len(slices.Concat(prepared...)) != len(cls[0].Changes) {
+			t.Fatalf("got %d CLs, want %d", len(slices.Concat(prepared...)), len(cls[0].Changes))
 		}
-		for _, ci := range submitted[0].Changes {
+		for _, ci := range slices.Concat(prepared...) {
 			if ci.Status != gerrit.ChangeStatusMerged {
 				t.Errorf("CL %d status = %q, want %q", ci.ChangeNumber, ci.Status, gerrit.ChangeStatusMerged)
 			}
@@ -2587,76 +2832,22 @@ func TestConvertInternalChangelistsMissingChangeID(t *testing.T) {
 		deps, privGerrit := newMinorCoalesceTestDeps(t, true)
 		taskCtx := &workflow.TaskContext{Context: deps.ctx, Logger: &workflowtest.Logger{T: t, Task: "pc2"}}
 
+		if err := privGerrit.UpdateChange("1234", func(ci *gerrit.ChangeInfo) { ci.ChangeID = "" }); err != nil {
+			t.Fatal(err)
+		}
+
 		rm, err := task.FetchReleaseMilestone(taskCtx, privGerrit, "99915010")
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, err = task.ConvertPatchChangelists(taskCtx, privGerrit, deps.gerrit.FakeGerrit, deps.buildTasks.GerritProject, rm, patchChanges(rm), nil)
-		if err == nil || !strings.Contains(err.Error(), "no Change-Id footer") {
-			t.Fatalf("convertInternalChangelists error = %v, want Change-Id footer error", err)
+		if err == nil || !strings.Contains(err.Error(), "invalid Change-Id") {
+			t.Fatalf("convertInternalChangelists error = %v, want invalid Change-Id error", err)
 		}
 	})
 }
 
 func TestSubmitCherryPicks(t *testing.T) {
-	workflowtest.Subtest(t, "happy", func(t *testing.T) {
-		deps, privGerrit := newMinorCoalesceTestDeps(t, true)
-		taskCtx, bi, cls := mustSecuritySetup(t, deps, privGerrit)
-
-		checkpoint, err := deps.buildTasks.createSecurityCheckpoint(taskCtx, bi, cls)
-		if err != nil {
-			t.Fatalf("createSecurityCheckpoint: %v", err)
-		}
-
-		cls, err = task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, cls)
-		if err != nil {
-			t.Fatalf("moveAndRebasePrivateChanges: %v", err)
-		}
-
-		submitted, err := task.SubmitPrivateChanges(taskCtx, privGerrit, "go", cls)
-		if err != nil {
-			t.Fatalf("submitPrivateChanges: %v", err)
-		}
-
-		internalBranches, err := deps.buildTasks.createInternalReleaseBranches(taskCtx, bi, submitted)
-		if err != nil {
-			t.Fatalf("createInternalReleaseBranches: %v", err)
-		}
-
-		cherryPicks, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, internalBranches, submitted, coalesceBackports())
-		if err != nil {
-			t.Fatalf("createSecurityCherryPicks: %v", err)
-		}
-
-		result, err := deps.buildTasks.submitCherryPicks(taskCtx, cherryPicks)
-		if err != nil {
-			t.Fatalf("submitCherryPicks: %v", err)
-		}
-		if len(result) == 0 {
-			t.Fatal("submitCherryPicks returned empty map")
-		}
-		for branch, urls := range result {
-			if len(urls) == 0 {
-				t.Errorf("branch %s has no submitted CL URLs", branch)
-			}
-			for _, url := range urls {
-				if !strings.Contains(url, "go-internal-review.git.corp.google.com") {
-					t.Errorf("branch %s URL %q does not look like a private CL URL", branch, url)
-				}
-			}
-		}
-
-		for _, cp := range cherryPicks {
-			ci, err := privGerrit.GetChange(deps.ctx, cp.ID)
-			if err != nil {
-				t.Fatalf("GetChange(%s): %v", cp.ID, err)
-			}
-			if ci.Status != gerrit.ChangeStatusMerged {
-				t.Errorf("cherry-pick %s status = %q, want %q", cp.ID, ci.Status, gerrit.ChangeStatusMerged)
-			}
-		}
-	})
-
 	workflowtest.Subtest(t, "already_merged_skip", func(t *testing.T) {
 		deps, privGerrit := newMinorCoalesceTestDeps(t, true)
 		taskCtx, bi, cls := mustSecuritySetup(t, deps, privGerrit)
@@ -2666,33 +2857,38 @@ func TestSubmitCherryPicks(t *testing.T) {
 			t.Fatalf("createSecurityCheckpoint: %v", err)
 		}
 
-		cls, err = task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, cls)
+		plan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, plan)
 		if err != nil {
 			t.Fatalf("moveAndRebasePrivateChanges: %v", err)
 		}
 
-		submitted, err := task.SubmitPrivateChanges(taskCtx, privGerrit, "go", cls)
+		err = task.SubmitChanges(taskCtx, privGerrit, prepared, false)
 		if err != nil {
 			t.Fatalf("submitPrivateChanges: %v", err)
 		}
 
-		internalBranches, err := deps.buildTasks.createInternalReleaseBranches(taskCtx, bi, submitted)
+		internalBranches, err := deps.buildTasks.createInternalReleaseBranches(taskCtx, bi, cls)
 		if err != nil {
 			t.Fatalf("createInternalReleaseBranches: %v", err)
 		}
 
-		cherryPicks, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, internalBranches, submitted, coalesceBackports())
+		cherryPicks, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, internalBranches, plan, coalesceBackports())
 		if err != nil {
 			t.Fatalf("createSecurityCherryPicks: %v", err)
 		}
 
-		for _, cp := range cherryPicks {
-			stored, err := privGerrit.GetChange(deps.ctx, cp.ID)
+		for _, cp := range slices.Concat(cherryPicks...) {
+			err := privGerrit.UpdateChange(cp.ID, func(ci *gerrit.ChangeInfo) {
+				ci.Status = gerrit.ChangeStatusMerged
+				ci.Submittable = false
+			})
 			if err != nil {
-				t.Fatalf("GetChange(%s): %v", cp.ID, err)
+				t.Fatal(err)
 			}
-			stored.Status = gerrit.ChangeStatusMerged
-			stored.Submittable = false
 			cp.Status = gerrit.ChangeStatusMerged
 			cp.Submittable = false
 		}
@@ -2730,11 +2926,9 @@ func TestCheckPrivateChangesErrors(t *testing.T) {
 		deps, privGerrit := newMinorCoalesceTestDeps(t, true)
 		taskCtx := &workflow.TaskContext{Context: deps.ctx, Logger: &workflowtest.Logger{T: t, Task: "check-notsub"}}
 
-		stored, err := privGerrit.GetChange(deps.ctx, "1234")
-		if err != nil {
+		if err := privGerrit.UpdateChange("1234", func(ci *gerrit.ChangeInfo) { ci.Submittable = false }); err != nil {
 			t.Fatal(err)
 		}
-		stored.Submittable = false
 
 		rm := &relmeta.ReleaseMilestone{
 			Patches: []*relmeta.SecurityPatch{{
@@ -2742,7 +2936,7 @@ func TestCheckPrivateChangesErrors(t *testing.T) {
 				Changelists: []string{"https://go-internal-review.git.corp.google.com/c/go/+/1234"},
 			}},
 		}
-		_, err = deps.buildTasks.checkPrivateChanges(taskCtx, rm, securityBranchInfo{}, nil)
+		_, err := deps.buildTasks.checkPrivateChanges(taskCtx, rm, securityBranchInfo{}, nil)
 		if err == nil {
 			t.Fatal("expected error for non-submittable CL")
 		}
@@ -2764,7 +2958,7 @@ func TestMoveAndRebasePrivateChangesErrors(t *testing.T) {
 			Submittable: true,
 		}
 
-		_, err := task.MoveAndRebaseAll(taskCtx, privGerrit, task.Checkpoint{Branch: "whatever"}, []*task.PatchChanges{{Patch: coalesceRM().Patches[0], Changes: []*gerrit.ChangeInfo{fakeCL}}})
+		_, err := task.MoveAndRebaseAll(taskCtx, privGerrit, task.Checkpoint{Branch: "whatever"}, task.SecurityPlan{Chains: []task.ChangeChain{{Changes: []task.PlannedChange{{Patch: coalesceRM().Patches[0], Change: fakeCL}}}}})
 		if err == nil {
 			t.Fatal("expected error for nonexistent CL")
 		}
@@ -2781,24 +2975,26 @@ func TestSubmitPrivateChangesError(t *testing.T) {
 			t.Fatalf("createSecurityCheckpoint: %v", err)
 		}
 
-		cls, err = task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, cls)
+		plan, err := task.PlanPrivateChanges(taskCtx, privGerrit, cls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := task.MoveAndRebaseAll(taskCtx, privGerrit, checkpoint, plan)
 		if err != nil {
 			t.Fatalf("moveAndRebasePrivateChanges: %v", err)
 		}
 
 		for _, ci := range cls[0].Changes {
-			stored, err := privGerrit.GetChange(deps.ctx, ci.ID)
-			if err != nil {
-				t.Fatalf("GetChange(%s): %v", ci.ID, err)
+			if err := privGerrit.UpdateChange(ci.ID, func(ci *gerrit.ChangeInfo) { ci.Submittable = false }); err != nil {
+				t.Fatal(err)
 			}
-			stored.Submittable = false
 		}
 
 		errCtx, cancel := context.WithTimeout(deps.ctx, 2*time.Second)
 		defer cancel()
 		errTaskCtx := &workflow.TaskContext{Context: errCtx, Logger: &workflowtest.Logger{T: t, Task: "submit-err"}}
 
-		_, err = task.SubmitPrivateChanges(errTaskCtx, privGerrit, "go", cls)
+		err = task.SubmitChanges(errTaskCtx, privGerrit, prepared, false)
 		if err == nil {
 			t.Fatal("expected error from submitPrivateChanges with non-submittable CLs")
 		}
@@ -2831,24 +3027,25 @@ func TestCreateSecurityCherryPicksConflict(t *testing.T) {
 
 		privGerrit.AddChange("go", "1234", &gerrit.ChangeInfo{
 			ID:                   "1234",
-			ChangeID:             "1234",
+			ChangeID:             "I0000000000000000000000000000000000000001",
 			ChangeNumber:         1234,
 			Branch:               "public",
 			Submittable:          true,
 			Mergeable:            true,
 			ContainsGitConflicts: true,
-		}, "crypto/tls: fix something\n\nFixes CVE-1985-0703\nFor golang/go#70001")
+		}, "crypto/tls: fix something\n\nFixes CVE-1985-0703\nFor golang/go#70001\n\nChange-Id: I0000000000000000000000000000000000000001")
 
-		cherryPicks, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, releaseBranches, cls, coalesceBackports())
+		plan := securityStackPlan(t, taskCtx, privGerrit, cls)
+		cherryPicks, err := deps.buildTasks.createSecurityCherryPicks(taskCtx, releaseBranches, plan, coalesceBackports())
 		if err != nil {
 			t.Fatalf("createSecurityCherryPicks: %v", err)
 		}
-		if got, want := len(cherryPicks), len(cls[0].Changes)*len(releaseBranches); got != want {
+		if got, want := len(slices.Concat(cherryPicks...)), len(cls[0].Changes)*len(releaseBranches); got != want {
 			t.Fatalf("got %d cherry-picks, want %d", got, want)
 		}
 		var conflicted int
-		for _, cp := range cherryPicks {
-			if cp.ChangeID != "1234" {
+		for _, cp := range slices.Concat(cherryPicks...) {
+			if cp.ChangeID != "I0000000000000000000000000000000000000001" {
 				continue
 			}
 			conflicted++
@@ -2858,6 +3055,110 @@ func TestCreateSecurityCherryPicksConflict(t *testing.T) {
 		}
 		if conflicted != len(releaseBranches) {
 			t.Errorf("got %d conflicted cherry-picks of 1234, want %d", conflicted, len(releaseBranches))
+		}
+		if len(cherryPicks) != 2*len(releaseBranches) {
+			t.Fatalf("got %d chains, want %d", len(cherryPicks), 2*len(releaseBranches))
+		}
+		var parents, children, independent []string
+		wantDisplay := map[string][]string{}
+		for i, chain := range cherryPicks {
+			branch := releaseBranches[i%len(releaseBranches)]
+			wantIDs := []string{cls[0].Changes[0].ChangeID, cls[0].Changes[1].ChangeID}
+			if i >= len(releaseBranches) {
+				wantIDs = []string{cls[0].Changes[2].ChangeID}
+			}
+			var gotIDs []string
+			for _, cp := range chain {
+				gotIDs = append(gotIDs, cp.ChangeID)
+				if cp.Branch != branch {
+					t.Errorf("chain %d contains CL on %s, want %s", i, cp.Branch, branch)
+				}
+				wantDisplay[branch] = append(wantDisplay[branch], task.PrivateChangeURL("go", cp.ChangeNumber))
+			}
+			if diff := cmp.Diff(wantIDs, gotIDs); diff != "" {
+				t.Fatalf("chain %d Change-Ids (-want +got):\n%s", i, diff)
+			}
+			if len(chain) == 2 {
+				parents = append(parents, chain[0].ID)
+				children = append(children, chain[1].ID)
+				if got := chain[1].Revisions[chain[1].CurrentRevision].Commit.Parents[0].CommitID; got != chain[0].CurrentRevision {
+					t.Errorf("child cherry-pick base = %s, want parent revision %s", got, chain[0].CurrentRevision)
+				}
+			} else {
+				independent = append(independent, chain[0].ID)
+			}
+		}
+
+		ctx, cancel := context.WithCancel(taskCtx.Context)
+		submitCtx := &workflow.TaskContext{Context: ctx, Logger: taskCtx.Logger}
+		done := make(chan struct{})
+		var result map[string][]string
+		var submitErr error
+		go func() {
+			defer close(done)
+			result, submitErr = deps.buildTasks.submitCherryPicks(submitCtx, cherryPicks)
+		}()
+		defer func() { cancel(); <-done }()
+		synctest.Wait()
+		if diff := cmp.Diff(independent, privGerrit.Submissions()); diff != "" {
+			t.Errorf("submissions with conflicted parents (-want +got):\n%s", diff)
+		}
+		status := func(id string) string {
+			t.Helper()
+			ci, err := privGerrit.GetChange(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ci.Status
+		}
+		for _, id := range append(slices.Clone(parents), children...) {
+			if got := status(id); got != "NEW" {
+				t.Errorf("CL %s status = %q while parent conflicted, want NEW", id, got)
+			}
+		}
+		for _, id := range independent {
+			if got := status(id); got != gerrit.ChangeStatusMerged {
+				t.Errorf("independent CL %s status = %q, want MERGED", id, got)
+			}
+		}
+		select {
+		case <-done:
+			t.Fatalf("submitCherryPicks finished while parents conflicted: %v", submitErr)
+		default:
+		}
+		for _, id := range parents {
+			err := privGerrit.UpdateChange(id, func(ci *gerrit.ChangeInfo) {
+				ci.ContainsGitConflicts = false
+				ci.WorkInProgress = false
+				ci.Submittable = true
+				rev := ci.Revisions[ci.CurrentRevision]
+				rev.Conflicts = nil
+				ci.Revisions[ci.CurrentRevision] = rev
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("submitCherryPicks did not finish after parents merged")
+		}
+		if submitErr != nil {
+			t.Errorf("submitCherryPicks: %v", submitErr)
+		}
+		if diff := cmp.Diff(append(slices.Clone(independent), parents...), privGerrit.Submissions()); diff != "" {
+			t.Errorf("submissions after parents merged (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(wantDisplay, result); diff != "" {
+			t.Errorf("submitted display (-want +got):\n%s", diff)
+		}
+		for _, cp := range slices.Concat(cherryPicks...) {
+			if cp.Status != gerrit.ChangeStatusMerged {
+				t.Errorf("CL %s status = %q, want MERGED", cp.ID, cp.Status)
+			}
 		}
 	})
 }
@@ -2879,16 +3180,26 @@ func TestSubmitCherryPicksUnownedWIP(t *testing.T) {
 		}
 		privGerrit.AddChange("go", "9999", ci, "crypto/tls: manual backport")
 
-		taskCtx := &workflow.TaskContext{Context: deps.ctx, Logger: &workflowtest.Logger{T: t, Task: t.Name()}}
+		ctx, cancel := context.WithCancel(deps.ctx)
+		taskCtx := &workflow.TaskContext{Context: ctx, Logger: &workflowtest.Logger{T: t, Task: t.Name()}}
+		ci.Topic = task.SecurityTopic(taskCtx, "go", "public", "9999")
 		done := make(chan error, 1)
 		go func() {
-			_, err := deps.buildTasks.submitCherryPicks(taskCtx, []*gerrit.ChangeInfo{ci})
+			_, err := deps.buildTasks.submitCherryPicks(taskCtx, [][]*gerrit.ChangeInfo{{ci}})
 			done <- err
 		}()
 
-		time.Sleep(time.Hour)
+		joined := false
+		defer func() {
+			cancel()
+			if !joined {
+				<-done
+			}
+		}()
+		synctest.Wait()
 		select {
 		case err := <-done:
+			joined = true
 			t.Fatalf("submitCherryPicks returned %v while CL is still WIP", err)
 		default:
 		}
@@ -2903,7 +3214,9 @@ func TestSubmitCherryPicksUnownedWIP(t *testing.T) {
 		ready := *got
 		ready.WorkInProgress = false
 		privGerrit.AddChange("go", "9999", &ready, "")
-		if err := <-done; err != nil {
+		err = <-done
+		joined = true
+		if err != nil {
 			t.Fatalf("submitCherryPicks after owner marked ready: %v", err)
 		}
 		if got, err = privGerrit.GetChange(deps.ctx, "9999"); err != nil {
@@ -2997,68 +3310,100 @@ func TestPublicizeErrors(t *testing.T) {
 	})
 }
 
-func TestMoveAndRebaseRebaseSuccess(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-		taskCtx := &workflow.TaskContext{Context: ctx, Logger: &workflowtest.Logger{T: t, Task: "rebase-success"}}
-
-		pubRepo := task.NewFakeRepo(t, "go")
-		base := pubRepo.Commit(map[string]string{"README": "hello"})
-		pubRepo.Branch("public", base)
-
-		privGerrit := task.NewFakeGerrit(t, pubRepo)
-
-		privGerrit.AddChange("go", "rebase-cl", &gerrit.ChangeInfo{
-			ID:           "rebase-cl",
-			ChangeID:     "rebase-cl",
-			ChangeNumber: 4242,
-			Branch:       "public",
-			Submittable:  true,
-			Mergeable:    true,
-		}, "test: rebase target")
-
-		pubRepo.CommitOnBranch("public", map[string]string{"advance.txt": "advance"})
-
-		newHead, err := privGerrit.ReadBranchHead(ctx, "go", "public")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := privGerrit.CreateBranch(ctx, "go", "checkpoint-rebase-test", gerrit.BranchInput{Revision: newHead}); err != nil {
-			t.Fatal(err)
-		}
-
-		ci, err := privGerrit.GetChange(ctx, "rebase-cl")
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		moved, err := task.MoveAndRebaseAll(taskCtx, privGerrit, task.Checkpoint{Branch: "checkpoint-rebase-test"}, []*task.PatchChanges{{
-			Patch: &relmeta.SecurityPatch{
-				ID:            1,
-				Track:         relmeta.Private,
-				GitHubIssueID: 70001,
-				CVE:           "CVE-1985-0703",
-				Changelists:   []string{"https://go-internal-review.git.corp.google.com/c/go/+/4242"},
-			},
-			Changes: []*gerrit.ChangeInfo{ci},
-		}})
-		if err != nil {
-			t.Fatalf("moveAndRebasePrivateChanges: %v", err)
-		}
-		if len(moved) != 1 || len(moved[0].Changes) != 1 {
-			t.Fatalf("unexpected result shape: %v", moved)
-		}
-		if moved[0].Changes[0].Branch != "checkpoint-rebase-test" {
-			t.Errorf("CL branch = %q, want %q", moved[0].Changes[0].Branch, "checkpoint-rebase-test")
-		}
-	})
-}
-
 func patchChanges(rm *relmeta.ReleaseMilestone) []*task.PatchChanges {
 	var patches []*task.PatchChanges
 	for _, p := range rm.Patches {
 		patches = append(patches, &task.PatchChanges{Patch: p})
 	}
 	return patches
+}
+
+type cherryPickEligibilityGerrit struct {
+	task.GerritClient
+	created int
+	fail    bool
+	started []string
+}
+
+func (g *cherryPickEligibilityGerrit) CreateCherryPick(ctx context.Context, id, branch, message, base, topic string) (gerrit.ChangeInfo, bool, error) {
+	if topic == "" {
+		return gerrit.ChangeInfo{}, false, fmt.Errorf("initial cherry-pick topic is empty")
+	}
+	if g.fail && g.created == 1 {
+		g.fail = false
+		return gerrit.ChangeInfo{}, false, fmt.Errorf("second cherry-pick failed")
+	}
+	ci, conflicts, err := g.GerritClient.CreateCherryPick(ctx, id, branch, message, base, topic)
+	if err == nil {
+		g.created++
+	}
+	return ci, conflicts, err
+}
+
+func (g *cherryPickEligibilityGerrit) StartTrybots(ctx context.Context, id string) error {
+	info, err := g.GerritClient.GetSubmittedTogether(ctx, id)
+	if err != nil {
+		return err
+	}
+	if len(info.Changes) != 2 {
+		return fmt.Errorf("CQ started before dependent group was complete: %d members", len(info.Changes))
+	}
+	g.started = append(g.started, id)
+	return g.GerritClient.StartTrybots(ctx, id)
+}
+
+func TestCreateSecurityCherryPicksRetryEligibility(t *testing.T) {
+	deps, fake := newMinorCoalesceTestDeps(t, true)
+	seedRiders(fake)
+	ctx, bi, cls := mustSecuritySetup(t, deps, fake)
+	branches, err := deps.buildTasks.createInternalReleaseBranches(ctx, bi, cls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := securityStackPlan(t, ctx, fake, cls)
+	plan.Chains = plan.Chains[:1]
+	if len(plan.Chains[0].Changes) != 2 {
+		t.Fatal("test needs a dependent pair")
+	}
+	client := &cherryPickEligibilityGerrit{GerritClient: fake, fail: true}
+	deps.buildTasks.PrivateGerritClient = client
+	if _, err := deps.buildTasks.createSecurityCherryPicks(ctx, branches[:1], plan, coalesceBackports()); err == nil || !strings.Contains(err.Error(), "second cherry-pick") {
+		t.Fatalf("first creation = %v, want injected failure", err)
+	}
+	if len(client.started) != 0 {
+		t.Errorf("CQ started on partial group: %v", client.started)
+	}
+	groups, err := deps.buildTasks.createSecurityCherryPicks(ctx, branches[:1], plan, coalesceBackports())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.created != 2 {
+		t.Errorf("created %d CLs, want exactly 2 across retry", client.created)
+	}
+	if len(groups) != 1 || len(groups[0]) != 2 {
+		t.Fatalf("retry groups = %v, want one pair", groups)
+	}
+	var wantStarted []string
+	for _, cp := range groups[0] {
+		wantStarted = append(wantStarted, cp.ID)
+		if want := task.SecurityTopic(ctx, "go", branches[0], strconv.Itoa(plan.Chains[0].Changes[0].Change.ChangeNumber)); cp.Topic != want {
+			t.Errorf("CP %s topic = %q, want %q", cp.ID, cp.Topic, want)
+		}
+	}
+	if diff := cmp.Diff(wantStarted, client.started); diff != "" {
+		t.Errorf("CQ calls (-want +got):\n%s", diff)
+	}
+}
+
+type conflictingCherryPickGerrit struct{ *task.FakeGerrit }
+
+func (g *conflictingCherryPickGerrit) CreateCherryPick(ctx context.Context, id, branch, message, base, topic string) (gerrit.ChangeInfo, bool, error) {
+	conflicts := func(v bool) error {
+		return g.UpdateChange(id, func(ci *gerrit.ChangeInfo) { ci.ContainsGitConflicts = v })
+	}
+	if err := conflicts(true); err != nil {
+		return gerrit.ChangeInfo{}, false, err
+	}
+	defer conflicts(false)
+	return g.FakeGerrit.CreateCherryPick(ctx, id, branch, message, base, topic)
 }

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -121,6 +122,7 @@ func NewFakeGerrit(t *testing.T, repos ...*FakeRepo) *FakeGerrit {
 		clProjects:     make(map[string]string),
 		clBases:        make(map[string]string),
 		changeKeys:     make(map[string]string),
+		asyncSubmit:    make(map[string]bool),
 	}
 	for _, r := range repos {
 		result.repos[r.name] = r
@@ -154,6 +156,8 @@ type FakeGerrit struct {
 	clBases        map[string]string
 	changeKeys     map[string]string
 	nextCL         int // Counter for generated cherry-pick CL IDs.
+	asyncSubmit    map[string]bool
+	submissions    []string
 
 	LastReviewers []string
 }
@@ -536,6 +540,11 @@ func (g *FakeGerrit) AddChange(project string, id string, ci *gerrit.ChangeInfo,
 		if err == nil && ci.Branch != "" {
 			if head, err := repo.dir.RunCommand(context.Background(), "rev-parse", ci.Branch); err == nil {
 				g.clBases[id] = strings.TrimSpace(string(head))
+				if ci.CurrentRevision == "" && len(ci.Revisions) == 0 {
+					if err := g.setChangeRevision(context.Background(), ci, repo, g.clBases[id], id+"\n"+commitMsg); err != nil {
+						repo.t.Fatal(err)
+					}
+				}
 			}
 		}
 	}
@@ -783,14 +792,88 @@ func (*FakeGerrit) SetHashtags(_ context.Context, changeID string, _ gerrit.Hash
 	return fmt.Errorf("pretend that SetHashtags failed")
 }
 
+func (g *FakeGerrit) lookup(changeID string) (*gerrit.ChangeInfo, bool) {
+	if ci, ok := g.cls[changeID]; ok {
+		return ci, true
+	}
+	for _, candidate := range g.cls {
+		if changeID == fmt.Sprintf("%s~%d", candidate.Project, candidate.ChangeNumber) {
+			return candidate, true
+		}
+	}
+	return nil, false
+}
+
 func (g *FakeGerrit) GetChange(_ context.Context, changeID string, _ ...gerrit.QueryChangesOpt) (*gerrit.ChangeInfo, error) {
 	g.changesMu.Lock()
 	defer g.changesMu.Unlock()
-	ci, ok := g.cls[changeID]
+	ci, ok := g.lookup(changeID)
 	if !ok {
 		return nil, NewGerritHTTPError(http.StatusNotFound, fmt.Sprintf("change %s not found\n", changeID))
 	}
-	return ci, nil
+	snapshot := *ci
+	snapshot.Revisions = maps.Clone(ci.Revisions)
+	return &snapshot, nil
+}
+
+func (g *FakeGerrit) UpdateChange(changeID string, fn func(*gerrit.ChangeInfo)) error {
+	g.changesMu.Lock()
+	defer g.changesMu.Unlock()
+	ci, ok := g.lookup(changeID)
+	if !ok {
+		return NewGerritHTTPError(http.StatusNotFound, fmt.Sprintf("change %s not found\n", changeID))
+	}
+	fn(ci)
+	return nil
+}
+
+func (g *FakeGerrit) GetSubmittedTogether(ctx context.Context, id string) (gerrit.SubmittedTogetherInfo, error) {
+	ci, err := g.GetChange(ctx, id)
+	if err != nil {
+		return gerrit.SubmittedTogetherInfo{}, err
+	}
+	g.changesMu.Lock()
+	defer g.changesMu.Unlock()
+	var info gerrit.SubmittedTogetherInfo
+	for _, member := range g.cls {
+		if member.Status != gerrit.ChangeStatusMerged && member.Status != gerrit.ChangeStatusAbandoned && (member.ID == ci.ID || (ci.Topic != "" && member.Topic == ci.Topic)) {
+			snapshot := *member
+			info.Changes = append(info.Changes, &snapshot)
+		}
+	}
+	if len(info.Changes) == 1 {
+		info.Changes = nil
+	}
+	return info, nil
+}
+
+func (g *FakeGerrit) SetTopic(_ context.Context, id, topic string) error {
+	return g.UpdateChange(id, func(ci *gerrit.ChangeInfo) { ci.Topic = topic })
+}
+
+func (g *FakeGerrit) MarkWorkInProgress(_ context.Context, id string) error {
+	g.changesMu.Lock()
+	defer g.changesMu.Unlock()
+	ci, ok := g.lookup(id)
+	if !ok {
+		return NewGerritHTTPError(http.StatusNotFound, fmt.Sprintf("change %s not found\n", id))
+	}
+	if ci.Status == gerrit.ChangeStatusMerged {
+		return NewGerritHTTPError(http.StatusConflict, "change is merged\n")
+	}
+	ci.WorkInProgress = true
+	return nil
+}
+
+func (g *FakeGerrit) StartTrybots(ctx context.Context, id string) error {
+	ci, err := g.GetChange(ctx, id)
+	if err != nil {
+		return err
+	}
+	if ci.Topic == "" {
+		return fmt.Errorf("starting trybots without a topic")
+	}
+	return nil
 }
 
 func (g *FakeGerrit) SubmitChange(_ context.Context, changeID string) (gerrit.ChangeInfo, error) {
@@ -800,21 +883,51 @@ func (g *FakeGerrit) SubmitChange(_ context.Context, changeID string) (gerrit.Ch
 	if !ok {
 		return gerrit.ChangeInfo{}, NewGerritHTTPError(http.StatusNotFound, fmt.Sprintf("change %s not found\n", changeID))
 	}
+	g.submissions = append(g.submissions, changeID)
+	if g.asyncSubmit[changeID] {
+		accepted := *ci
+		accepted.Submittable = false
+		return accepted, nil
+	}
 	if ci.Status == gerrit.ChangeStatusMerged {
 		return gerrit.ChangeInfo{}, NewGerritHTTPError(http.StatusConflict, "change is merged\n")
 	}
 	if ci.WorkInProgress {
 		return gerrit.ChangeInfo{}, NewGerritHTTPError(http.StatusConflict, fmt.Sprintf("change %d is marked work in progress\n", ci.ChangeNumber))
 	}
-	project := g.clProjects[changeID]
-	repo, err := g.repo(project)
-	if err != nil {
-		return gerrit.ChangeInfo{}, err
+	var members []*gerrit.ChangeInfo
+	for _, member := range g.cls {
+		if member.ID == ci.ID || (ci.Topic != "" && member.Topic == ci.Topic && member.Status != gerrit.ChangeStatusMerged && member.Status != gerrit.ChangeStatusAbandoned) {
+			if member.WorkInProgress || !member.Submittable {
+				return gerrit.ChangeInfo{}, NewGerritHTTPError(http.StatusConflict, "topic is not ready\n")
+			}
+			members = append(members, member)
+		}
 	}
-	repo.CommitOnBranchWithMessage(ci.Branch, g.commitMessages[changeID], map[string]string{"security-" + changeID + ".txt": "fix from " + changeID})
-	ci.Status = gerrit.ChangeStatusMerged
-	ci.Submittable = false
+	slices.SortFunc(members, func(a, b *gerrit.ChangeInfo) int { return a.ChangeNumber - b.ChangeNumber })
+	for _, member := range members {
+		project := g.clProjects[member.ID]
+		repo, err := g.repo(project)
+		if err != nil {
+			return gerrit.ChangeInfo{}, err
+		}
+		repo.CommitOnBranchWithMessage(member.Branch, g.commitMessages[member.ID], map[string]string{"security-" + member.ID + ".txt": "fix from " + member.ID})
+		member.Status = gerrit.ChangeStatusMerged
+		member.Submittable = false
+	}
 	return *ci, nil
+}
+
+func (g *FakeGerrit) SubmitAsynchronously(changeID string) {
+	g.changesMu.Lock()
+	defer g.changesMu.Unlock()
+	g.asyncSubmit[changeID] = true
+}
+
+func (g *FakeGerrit) Submissions() []string {
+	g.changesMu.Lock()
+	defer g.changesMu.Unlock()
+	return slices.Clone(g.submissions)
 }
 
 func (g *FakeGerrit) MarkReady(_ context.Context, changeID string) error {
@@ -831,7 +944,7 @@ func (g *FakeGerrit) MarkReady(_ context.Context, changeID string) error {
 	return nil
 }
 
-func (g *FakeGerrit) CreateCherryPick(ctx context.Context, changeID string, branch string, message string) (gerrit.ChangeInfo, bool, error) {
+func (g *FakeGerrit) CreateCherryPick(ctx context.Context, changeID string, branch string, message string, base string, topic string) (gerrit.ChangeInfo, bool, error) {
 	g.changesMu.Lock()
 	defer g.changesMu.Unlock()
 	orig, ok := g.cls[changeID]
@@ -847,6 +960,7 @@ func (g *FakeGerrit) CreateCherryPick(ctx context.Context, changeID string, bran
 			return gerrit.ChangeInfo{}, false, NewGerritHTTPError(http.StatusBadRequest, fmt.Sprintf("Cherry-pick with Change-Id %s could not update the existing change %d in destination branch %s of project %s, because the change was closed (%s)\n", ci.ChangeID, ci.ChangeNumber, branch, project, ci.Status))
 		}
 		g.commitMessages[id] = message
+		ci.Topic = topic
 		return *ci, ci.ContainsGitConflicts, nil
 	}
 	g.nextCL++
@@ -854,6 +968,7 @@ func (g *FakeGerrit) CreateCherryPick(ctx context.Context, changeID string, bran
 	conflicts := orig.ContainsGitConflicts
 	cp := &gerrit.ChangeInfo{
 		ID:                   cpID,
+		Topic:                topic,
 		ChangeID:             orig.ChangeID,
 		ChangeNumber:         g.nextCL,
 		Branch:               branch,
@@ -871,11 +986,18 @@ func (g *FakeGerrit) CreateCherryPick(ctx context.Context, changeID string, bran
 	if err != nil {
 		return gerrit.ChangeInfo{}, false, err
 	}
-	head, err := repo.dir.RunCommand(ctx, "rev-parse", branch)
-	if err != nil {
+	if base == "" {
+		head, err := repo.dir.RunCommand(ctx, "rev-parse", branch)
+		if err != nil {
+			return gerrit.ChangeInfo{}, false, err
+		}
+		base = strings.TrimSpace(string(head))
+	}
+	g.clBases[cpID] = base
+	cp.Project = project
+	if err := g.setChangeRevision(ctx, cp, repo, g.clBases[cpID], cpID+"\n"+message); err != nil {
 		return gerrit.ChangeInfo{}, false, err
 	}
-	g.clBases[cpID] = strings.TrimSpace(string(head))
 	return *cp, conflicts, nil
 }
 
@@ -935,6 +1057,76 @@ func (g *FakeGerrit) RebaseChange(ctx context.Context, changeID string, baseRev 
 		}
 	}
 	return *ci, nil
+}
+
+func (g *FakeGerrit) setChangeRevision(ctx context.Context, ci *gerrit.ChangeInfo, repo *FakeRepo, parent, message string) error {
+	tree, err := repo.dir.RunCommand(ctx, "rev-parse", parent+"^{tree}")
+	if err != nil {
+		return err
+	}
+	commit, err := repo.dir.RunCommand(ctx, "-c", "user.name=relui", "-c", "user.email=relui@example.com", "commit-tree", strings.TrimSpace(string(tree)), "-p", parent, "-m", message)
+	if err != nil {
+		return err
+	}
+	ci.CurrentRevision = strings.TrimSpace(string(commit))
+	if ci.Revisions == nil {
+		ci.Revisions = map[string]gerrit.RevisionInfo{}
+	}
+	ci.Revisions[ci.CurrentRevision] = gerrit.RevisionInfo{Commit: &gerrit.CommitInfo{Parents: []gerrit.CommitInfo{{CommitID: parent}}}, Conflicts: &gerrit.ConflictsInfo{ContainsConflicts: ci.ContainsGitConflicts}}
+	return nil
+}
+
+func (g *FakeGerrit) RebaseChain(ctx context.Context, changeID string) ([]*gerrit.ChangeInfo, error) {
+	g.changesMu.Lock()
+	defer g.changesMu.Unlock()
+	ci := g.cls[changeID]
+	if ci == nil {
+		return nil, NewGerritHTTPError(http.StatusNotFound, fmt.Sprintf("change %s not found\n", changeID))
+	}
+	var chain []*gerrit.ChangeInfo
+	for ci != nil && ci.Status != gerrit.ChangeStatusMerged {
+		commit := ci.Revisions[ci.CurrentRevision].Commit
+		if commit == nil || len(commit.Parents) != 1 {
+			return nil, fmt.Errorf("FakeGerrit only supports chain rebases with linear ancestry")
+		}
+		chain = append(chain, ci)
+		parent := commit.Parents[0].CommitID
+		ci = nil
+		for _, other := range g.cls {
+			if _, ok := other.Revisions[parent]; ok {
+				ci = other
+				break
+			}
+		}
+	}
+	slices.Reverse(chain)
+	if len(chain) == 0 {
+		return nil, fmt.Errorf("no open changes to rebase")
+	}
+	repo, err := g.repo(chain[0].Project)
+	if err != nil {
+		return nil, err
+	}
+	head, err := repo.dir.RunCommand(ctx, "rev-parse", chain[0].Branch)
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimSpace(string(head))
+	changed := false
+	for _, ci := range chain {
+		if ci.Revisions[ci.CurrentRevision].Commit.Parents[0].CommitID != base {
+			changed = true
+			if err := g.setChangeRevision(ctx, ci, repo, base, ci.ID+"\n"+g.commitMessages[ci.ID]); err != nil {
+				return nil, err
+			}
+		}
+		g.clBases[ci.ID] = base
+		base = ci.CurrentRevision
+	}
+	if !changed {
+		return nil, NewGerritHTTPError(http.StatusConflict, "The whole chain is already up to date.\n")
+	}
+	return chain, nil
 }
 
 func (g *FakeGerrit) GetRevisionActions(_ context.Context, changeID, revision string) (map[string]*gerrit.ActionInfo, error) {

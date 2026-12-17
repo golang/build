@@ -415,8 +415,13 @@ type RevisionInfo struct {
 	Commit            *CommitInfo           `json:"commit"`
 	Files             map[string]*FileInfo  `json:"files"`
 	CommitWithFooters string                `json:"commit_with_footers"`
+	Conflicts         *ConflictsInfo        `json:"conflicts,omitempty"`
 	Kind              string                `json:"kind"`
 	// TODO: more
+}
+
+type ConflictsInfo struct {
+	ContainsConflicts bool `json:"contains_conflicts"`
 }
 
 type CommitInfo struct {
@@ -693,6 +698,16 @@ func (c *Client) GetHashtags(ctx context.Context, changeID string) ([]string, er
 	var res []string
 	err := c.do(ctx, &res, "GET", fmt.Sprintf("/changes/%s/hashtags", changeID))
 	return res, err
+}
+
+// SetTopic sets the topic of a change.
+//
+// See https://gerrit-review.googlesource.com/Documentation/rest-api-changes.html#set-topic.
+func (c *Client) SetTopic(ctx context.Context, changeID, topic string) error {
+	var result string
+	return c.do(ctx, &result, "PUT", "/changes/"+url.PathEscape(changeID)+"/topic", reqBodyJSON{&struct {
+		Topic string `json:"topic"`
+	}{topic}})
 }
 
 // DeleteTopic deletes the topic of a change.
@@ -1136,6 +1151,24 @@ func (c *Client) GetGroupMembers(ctx context.Context, groupID string) ([]Account
 	return ais, err
 }
 
+// SubmittedTogetherInfo contains the changes to be submitted together.
+//
+// See https://gerrit-review.googlesource.com/Documentation/rest-api-changes.html#submitted-together-info.
+type SubmittedTogetherInfo struct {
+	Changes           []*ChangeInfo `json:"changes"`
+	NonVisibleChanges int           `json:"non_visible_changes"`
+}
+
+// GetSubmittedTogether returns the changes to be submitted together, including
+// the count of non-visible changes.
+//
+// See https://gerrit-review.googlesource.com/Documentation/rest-api-changes.html#submitted-together.
+func (c *Client) GetSubmittedTogether(ctx context.Context, changeID string) (SubmittedTogetherInfo, error) {
+	var info SubmittedTogetherInfo
+	err := c.do(ctx, &info, "GET", "/changes/"+url.PathEscape(changeID)+"/submitted_together", urlValues{"o": {"NON_VISIBLE_CHANGES"}})
+	return info, err
+}
+
 // SubmitChange submits the given change.
 // For the API call, see https://gerrit-review.googlesource.com/Documentation/rest-api-changes.html#submit-change
 // The changeID is https://gerrit-review.googlesource.com/Documentation/rest-api-changes.html#change-id
@@ -1231,6 +1264,8 @@ func (c *Client) CherryPickRevision(ctx context.Context, changeID, revisionID st
 //
 // See https://gerrit-review.googlesource.com/Documentation/rest-api-changes.html#cherrypick-input.
 type CherryPickInput struct {
+	Topic          string `json:"topic,omitempty"`
+	Base           string `json:"base,omitempty"`
 	Destination    string `json:"destination"`
 	KeepReviewers  bool   `json:"keep_reviewers"`
 	AllowConflicts bool   `json:"allow_conflicts"`
@@ -1264,6 +1299,18 @@ func (c *Client) RebaseChange(ctx context.Context, changeID string, ri RebaseInp
 	return change, err
 }
 
+// RebaseChain rebases a change and its ancestors onto a new base revision, or
+// directly on top of the target branch.
+//
+// See https://gerrit-review.googlesource.com/Documentation/rest-api-changes.html#rebase-chain.
+func (c *Client) RebaseChain(ctx context.Context, changeID string, ri RebaseInput) ([]*ChangeInfo, error) {
+	var chain struct {
+		Changes []*ChangeInfo `json:"rebased_changes"`
+	}
+	err := c.do(ctx, &chain, "POST", "/changes/"+changeID+"/rebase:chain", reqBodyJSON{&ri}, wantResStatus(http.StatusOK))
+	return chain.Changes, err
+}
+
 // RebaseInput contains the options for rebasing a change.
 //
 // See https://gerrit-review.googlesource.com/Documentation/rest-api-changes.html#rebase-input.
@@ -1288,6 +1335,14 @@ type CommitMessageInput struct {
 func (c *Client) SetCommitMessage(ctx context.Context, changeID string, cmi CommitMessageInput) error {
 	var ok string
 	return c.do(ctx, &ok, "PUT", "/changes/"+changeID+"/message", reqBodyJSON{&cmi})
+}
+
+// MarkWorkInProgress marks the given change as work in progress.
+//
+// See https://gerrit-review.googlesource.com/Documentation/rest-api-changes.html#set-work-in-progress.
+func (c *Client) MarkWorkInProgress(ctx context.Context, changeID string) error {
+	var ok string
+	return c.do(ctx, &ok, "POST", "/changes/"+url.PathEscape(changeID)+"/wip")
 }
 
 // MarkReady marks the given work-in-progress change as ready for review.

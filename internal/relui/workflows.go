@@ -25,9 +25,9 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/storage"
@@ -509,19 +509,20 @@ func createMinorReleaseWorkflow(build *BuildReleaseTasks, milestone *task.Milest
 
 	// All checkpoint branches are created with timestamp
 	// trailers to ensure workflow restarts are idempotent.
-	checkpoint := wf.Task2(wd, "Create checkpoint branch", build.createSecurityCheckpoint, branchInfo, cls)
-	cls = wf.Task3(wd, "Move and rebase private changes", task.MoveAndRebaseAll, wf.Const(build.PrivateGerritClient), checkpoint, cls)
-	cls = wf.Task3(wd, "Submit private changes", task.SubmitPrivateChanges, wf.Const(build.PrivateGerritClient), wf.Const(build.PrivateGerritProject), cls)
+	plan := wf.Task2(wd, "Plan private change chains", task.PlanPrivateChanges, wf.Const(build.PrivateGerritClient), cls)
+	checkpoint := wf.Task2(wd, "Create checkpoint branch", build.createSecurityCheckpoint, branchInfo, cls, wf.After(plan))
+	prepared := wf.Task3(wd, "Move and rebase private changes", task.MoveAndRebaseAll, wf.Const(build.PrivateGerritClient), checkpoint, plan)
+	submitted := wf.Action3(wd, "Submit private changes", task.SubmitChanges, wf.Const(build.PrivateGerritClient), prepared, wf.Const(false))
 
 	// All internalBranches are created without a timestamp
 	// trailer; on workflow-abandon-and-restart, existing
 	// internalBranches are adopted.
-	internalBranches := wf.Task2(wd, "Create internal release branches", build.createInternalReleaseBranches, branchInfo, cls)
+	internalBranches := wf.Task2(wd, "Create internal release branches", build.createInternalReleaseBranches, branchInfo, cls, wf.After(submitted))
 
 	// For all backports, we create cherry-picks for each
 	// SecurityPatch that does not specify Manual and its
 	// DeploymentMap.
-	cherryPicks := wf.Task3(wd, "Create cherry-picks", build.createSecurityCherryPicks, internalBranches, cls, backports)
+	cherryPicks := wf.Task3(wd, "Create cherry-picks", build.createSecurityCherryPicks, internalBranches, plan, backports)
 
 	// In most cases, a single coalesce step is achieved
 	// after submitting all cherry-picks to their target
@@ -991,171 +992,159 @@ func (b *BuildReleaseTasks) createInternalReleaseBranches(ctx *wf.TaskContext, b
 	return internalBranches, nil
 }
 
-func (b *BuildReleaseTasks) createSecurityCherryPicks(ctx *wf.TaskContext, releaseBranches []string, patches []*task.PatchChanges, backports task.BackportManifest) ([]*gerrit.ChangeInfo, error) {
-	var cherryPicks []*gerrit.ChangeInfo
-	for _, p := range patches {
-		if len(p.Patch.DeploymentMap) != 0 {
-			continue
-		}
-		for _, ci := range p.Changes {
-			for _, releaseBranch := range releaseBranches {
-				// Check whether a non-abandoned cherry-pick of this
-				// change already exists on the target branch (e.g. from
-				// a prior run). The Change-Id footer is preserved in
-				// the cherry-pick commit message, so we query by it.
-				existing, err := b.PrivateGerritClient.QueryChanges(ctx,
-					fmt.Sprintf("project:%s branch:%s change:%s -is:abandoned",
-						b.PrivateGerritProject, releaseBranch, ci.ChangeID))
-				if err != nil {
-					return nil, err
-				}
-				if len(existing) > 0 {
-					ctx.Printf("Skipping cherry-pick of %s to %s: existing CL %s (status %s)",
-						ci.ChangeID, releaseBranch,
-						task.PrivateChangeURL(b.PrivateGerritProject, existing[0].ChangeNumber),
-						existing[0].Status)
-					cherryPicks = append(cherryPicks, existing[0])
-					continue
-				}
-				major := majorFromMinor(strings.TrimPrefix(releaseBranch, "internal-"))
-				line := strings.TrimPrefix(strings.TrimPrefix(major, "release-branch."), "go")
-
-				commitMessage, err := b.PrivateGerritClient.GetCommitMessage(ctx, ci.ID)
-				if err != nil {
-					return nil, err
-				}
-				loc := task.RiderIssueRE.FindStringIndex(commitMessage)
-				if loc == nil {
-					return nil, fmt.Errorf("change %s is missing its security riders", task.PrivateChangeURL(b.PrivateGerritProject, ci.ChangeNumber))
-				}
-				if backport, ok := backports[p.Patch.ID][line]; ok {
-					commitMessage = fmt.Sprintf("%s\nFixes golang/go#%d%s", commitMessage[:loc[1]], backport, commitMessage[loc[1]:])
-				}
-				commitMessage = fmt.Sprintf("[%s] %s", major, commitMessage)
-
-				cpCI, conflicts, err := b.PrivateGerritClient.CreateCherryPick(ctx, ci.ID, releaseBranch, commitMessage)
-				if err != nil {
-					return nil, err
-				}
-				if conflicts {
-					ctx.Printf("Cherry-pick of %s has merge conflicts against %s: %s",
-						task.PrivateChangeURL(b.PrivateGerritProject, ci.ChangeNumber), releaseBranch, task.PrivateChangeURL(b.PrivateGerritProject, cpCI.ChangeNumber))
-				}
-				cp := cpCI
-				cherryPicks = append(cherryPicks, &cp)
+func (b *BuildReleaseTasks) createSecurityCherryPicks(ctx *wf.TaskContext, releaseBranches []string, plan task.SecurityPlan, backports task.BackportManifest) ([][]*gerrit.ChangeInfo, error) {
+	for _, chain := range plan.Chains {
+		omitted := false
+		for _, change := range chain.Changes {
+			p := change.Patch
+			if p.ManuallyDeployed() {
+				omitted = true
+			} else if omitted {
+				return nil, fmt.Errorf("security patch %d has a manually deployed prerequisite; resolve backports manually", p.ID)
 			}
 		}
 	}
-	return cherryPicks, nil
+	var chains [][]*gerrit.ChangeInfo
+	for _, chain := range plan.Chains {
+		if len(chain.Changes) == 0 {
+			continue
+		}
+		for _, releaseBranch := range releaseBranches {
+			topic := task.SecurityTopic(ctx, b.PrivateGerritProject, releaseBranch, strconv.Itoa(chain.Changes[0].Change.ChangeNumber))
+			var cherryPicks []*gerrit.ChangeInfo
+			base := ""
+			for _, change := range chain.Changes {
+				if change.Patch.ManuallyDeployed() {
+					continue
+				}
+				cp, err := b.createOrReuseSecurityCherryPick(ctx, change, releaseBranch, base, topic, backports)
+				if err != nil {
+					return nil, err
+				}
+				cherryPicks = append(cherryPicks, cp)
+				base = cp.CurrentRevision
+			}
+			if len(cherryPicks) != 0 {
+				if err := task.CheckSubmittedTogether(ctx, b.PrivateGerritClient, cherryPicks); err != nil {
+					return nil, err
+				}
+				for _, cp := range cherryPicks {
+					if cp.Status != gerrit.ChangeStatusMerged && !cp.ContainsGitConflicts && !cp.WorkInProgress {
+						if err := b.PrivateGerritClient.StartTrybots(ctx, cp.ID); err != nil {
+							return nil, err
+						}
+					}
+				}
+				chains = append(chains, cherryPicks)
+			}
+		}
+	}
+	return chains, nil
+}
+
+func (b *BuildReleaseTasks) createOrReuseSecurityCherryPick(ctx *wf.TaskContext, change task.PlannedChange, releaseBranch, base, topic string, backports task.BackportManifest) (*gerrit.ChangeInfo, error) {
+	p, ci := change.Patch, change.Change
+	// Check whether a non-abandoned cherry-pick of this
+	// change already exists on the target branch (e.g. from
+	// a prior run). The Change-Id footer is preserved in
+	// the cherry-pick commit message, so we query by it.
+	existing, err := b.PrivateGerritClient.QueryChanges(ctx,
+		fmt.Sprintf("project:%s branch:%s change:%s -is:abandoned",
+			b.PrivateGerritProject, releaseBranch, ci.ChangeID))
+	if err != nil {
+		return nil, err
+	}
+	if len(existing) > 1 {
+		return nil, fmt.Errorf("multiple cherry-picks of %s on %s; resolve manually", ci.ChangeID, releaseBranch)
+	}
+	if len(existing) == 1 {
+		cp, err := b.PrivateGerritClient.GetChange(ctx, existing[0].ID, gerrit.QueryChangesOpt{Fields: []string{"CURRENT_REVISION", "CURRENT_COMMIT"}})
+		if err != nil {
+			return nil, err
+		}
+		r := cp.Revisions[cp.CurrentRevision]
+		if cp.Project != b.PrivateGerritProject || cp.Branch != releaseBranch || cp.ChangeID != ci.ChangeID || cp.Status == gerrit.ChangeStatusAbandoned || cp.CurrentRevision == "" || (cp.Status != gerrit.ChangeStatusMerged && (r.Commit == nil || len(r.Commit.Parents) != 1 || (base != "" && r.Commit.Parents[0].CommitID != base))) {
+			return nil, fmt.Errorf("mismatched cherry-pick %s on %s; resolve manually", cp.ID, releaseBranch)
+		}
+		if cp.Topic != topic {
+			return nil, fmt.Errorf("cherry-pick %s has topic %q, want %q; resolve manually", cp.ID, cp.Topic, topic)
+		}
+		ctx.Printf("Reusing cherry-pick %s on %s", cp.ID, releaseBranch)
+		return cp, nil
+	}
+	major := majorFromMinor(strings.TrimPrefix(releaseBranch, "internal-"))
+	line := strings.TrimPrefix(strings.TrimPrefix(major, "release-branch."), "go")
+
+	commitMessage, err := b.PrivateGerritClient.GetCommitMessage(ctx, strconv.Itoa(ci.ChangeNumber))
+	if err != nil {
+		return nil, err
+	}
+	loc := task.RiderIssueRE.FindStringIndex(commitMessage)
+	if loc == nil {
+		return nil, fmt.Errorf("change %s is missing its security riders", task.PrivateChangeURL(b.PrivateGerritProject, ci.ChangeNumber))
+	}
+	if backport, ok := backports[p.ID][line]; ok {
+		commitMessage = fmt.Sprintf("%s\nFixes golang/go#%d%s", commitMessage[:loc[1]], backport, commitMessage[loc[1]:])
+	}
+	commitMessage = fmt.Sprintf("[%s] %s", major, commitMessage)
+
+	cpCI, conflicts, err := b.PrivateGerritClient.CreateCherryPick(ctx, strconv.Itoa(ci.ChangeNumber), releaseBranch, commitMessage, base, topic)
+	if err != nil {
+		return nil, err
+	}
+	if conflicts {
+		ctx.Printf("Cherry-pick of %s has merge conflicts against %s: %s",
+			task.PrivateChangeURL(b.PrivateGerritProject, ci.ChangeNumber), releaseBranch, task.PrivateChangeURL(b.PrivateGerritProject, cpCI.ChangeNumber))
+	}
+	if cpCI.CurrentRevision == "" {
+		return nil, fmt.Errorf("cherry-pick %s has no current revision; inspect Gerrit before retrying", cpCI.ID)
+	}
+	return &cpCI, nil
 }
 
 // submitCherryPicks waits for the cherry-pick CLs to become submittable and
 // submits them, landing the security fixes on the internal release branches.
 // It returns a display map of internal release branch to submitted CL URLs.
-func (b *BuildReleaseTasks) submitCherryPicks(ctx *wf.TaskContext, cherryPicks []*gerrit.ChangeInfo) (map[string][]string, error) {
-	var (
-		awaiting []string
-		seen     = make(map[string]string, len(cherryPicks))
-	)
-	for _, cp := range cherryPicks {
-		if cp.Status != gerrit.ChangeStatusMerged {
-			seen[cp.ID] = "not submittable"
-			awaiting = append(awaiting, task.PrivateChangeURL(b.PrivateGerritProject, cp.ChangeNumber))
-		}
-	}
-	ctx.Printf("awaiting submission of CL(s): %s", strings.Join(awaiting, ", "))
-
-	var (
-		done      = make(chan struct{})
-		logCh     = make(chan string)
-		remaining atomic.Int64
-	)
-	go func() {
-		defer close(done)
-		tick := time.Tick(30 * time.Minute)
-		for {
-			select {
-			case u, ok := <-logCh:
-				if !ok {
-					return
-				}
-				ctx.Printf("%s", u)
-			case <-tick:
-				ctx.Printf("Waiting on %d changes...", remaining.Load())
-			}
-		}
-	}()
-	remaining.Store(int64(len(awaiting)))
-
-	observe := func(ci *gerrit.ChangeInfo, state string) {
-		if seen[ci.ID] == state {
-			return
-		}
-		seen[ci.ID] = state
-		logCh <- fmt.Sprintf("CL %s: %s", task.PrivateChangeURL(b.PrivateGerritProject, ci.ChangeNumber), state)
-	}
-
-	_, err := task.AwaitCondition(ctx, time.Second*10, func() (string, bool, error) {
-		for i, cp := range cherryPicks {
-			if cp.Status == gerrit.ChangeStatusMerged {
-				continue
-			}
-			ci, err := b.PrivateGerritClient.GetChange(ctx, cp.ID, gerrit.QueryChangesOpt{Fields: []string{"SUBMITTABLE"}})
-			if err != nil {
-				return "", false, err
-			}
-			if !ci.Submittable {
-				observe(ci, "not submittable")
-				continue
-			}
-			if ci.WorkInProgress {
-				var httpErr *gerrit.HTTPError
-				switch err := b.PrivateGerritClient.MarkReady(ctx, ci.ID); {
-				case err == nil:
-				case errors.As(err, &httpErr) && httpErr.Res.StatusCode == http.StatusForbidden:
-					observe(ci, fmt.Sprintf("must be marked ready by its patch owner: %v", err))
-					continue
-				default:
-					return "", false, err
-				}
-			}
-			submitted, err := b.PrivateGerritClient.SubmitChange(ctx, ci.ID)
-			if err != nil {
-				return "", false, err
-			}
-			cherryPicks[i] = &submitted
-			remaining.Add(-1)
-			observe(ci, "submitted")
-		}
-		return "", remaining.Load() == 0, nil
-	})
-	close(logCh)
-	<-done
-	if err != nil {
+func (b *BuildReleaseTasks) submitCherryPicks(ctx *wf.TaskContext, cherryPicks [][]*gerrit.ChangeInfo) (map[string][]string, error) {
+	if err := task.SubmitChanges(ctx, b.PrivateGerritClient, cherryPicks, true); err != nil {
 		return nil, err
 	}
 
 	submitted := map[string][]string{}
-	for _, cp := range cherryPicks {
-		submitted[cp.Branch] = append(submitted[cp.Branch], task.PrivateChangeURL(b.PrivateGerritProject, cp.ChangeNumber))
+	for _, chain := range cherryPicks {
+		for _, cp := range chain {
+			submitted[cp.Branch] = append(submitted[cp.Branch], task.PrivateChangeURL(b.PrivateGerritProject, cp.ChangeNumber))
+		}
 	}
 	return submitted, nil
 }
 
 func (b *BuildReleaseTasks) deployManualBackports(ctx *wf.TaskContext, releaseBranches []string, patches []*task.PatchChanges, coalesced map[string][]string) (map[string][]string, error) {
-	var cls []*gerrit.ChangeInfo
+	var cls [][]*gerrit.ChangeInfo
 	for _, p := range patches {
-		if len(p.Patch.DeploymentMap) == 0 {
+		if !p.Patch.ManuallyDeployed() {
 			continue
 		}
 		for _, releaseBranch := range releaseBranches {
 			for _, clURL := range task.DeployedChangelists(p.Patch, b.PrivateGerritProject, releaseBranch) {
 				_, num, _ := strings.Cut(clURL, "/+/")
+				current, err := b.PrivateGerritClient.GetChange(ctx, num)
+				if err != nil {
+					return nil, err
+				}
+				if current.Status != gerrit.ChangeStatusMerged {
+					if err := b.PrivateGerritClient.MarkWorkInProgress(ctx, current.ID); err != nil {
+						return nil, err
+					}
+					if err := b.PrivateGerritClient.SetTopic(ctx, current.ID, task.SecurityTopic(ctx, b.PrivateGerritProject, releaseBranch, num)); err != nil {
+						return nil, err
+					}
+				}
 				ci, err := task.MoveAndRebase(ctx, b.PrivateGerritClient, num, releaseBranch)
 				if err != nil {
 					return nil, err
 				}
-				cls = append(cls, ci)
+				cls = append(cls, []*gerrit.ChangeInfo{ci})
 			}
 		}
 	}
@@ -1180,7 +1169,7 @@ func (b *BuildReleaseTasks) confirmManualBackports(ctx *wf.TaskContext, releaseB
 	var summary strings.Builder
 	for _, releaseBranch := range releaseBranches {
 		for _, p := range patches {
-			if len(p.Patch.DeploymentMap) == 0 {
+			if !p.Patch.ManuallyDeployed() {
 				continue
 			}
 			for _, clURL := range task.DeployedChangelists(p.Patch, b.PrivateGerritProject, releaseBranch) {

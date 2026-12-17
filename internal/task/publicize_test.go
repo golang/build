@@ -98,13 +98,15 @@ func TestPublicizePrivateChangesAlreadyPublicized(t *testing.T) {
 		securityCommit := strings.TrimSpace(string(privRepo.runGit("rev-parse", "HEAD")))
 		pubGerrit := NewFakeGerrit(t, pubRepo)
 		privGerrit := NewFakeGerrit(t, privRepo)
+		ctx := &wf.TaskContext{Context: context.Background(), Logger: &workflowtest.Logger{T: t, Task: t.Name()}}
 		pubGerrit.AddChange("go", "pub-1", &gerrit.ChangeInfo{
+			ID:           "go~9001",
 			ChangeID:     changeID,
 			ChangeNumber: 9001,
 			Branch:       "master",
 			Status:       gerrit.ChangeStatusNew,
+			Topic:        SecurityTopic(ctx, "go", "master", "public"),
 		}, "security fix")
-		ctx := &wf.TaskContext{Context: context.Background(), Logger: &workflowtest.Logger{T: t, Task: t.Name()}}
 		existing, err := PublicizePrivateChanges(ctx, PublicizeParams{
 			Git: new(Git), Public: pubGerrit, Private: privGerrit,
 			Project: "go", TargetBranch: "master", StartingHead: base,

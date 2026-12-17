@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/mail"
+	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -33,6 +35,49 @@ type fakePrivXGerrit struct {
 	*FakeGerrit
 
 	changes map[string]*gerrit.ChangeInfo
+}
+
+type fakePrivXPublicGerrit struct {
+	*FakeGerrit
+	base      string
+	topicFile string
+}
+
+func (g *fakePrivXPublicGerrit) QueryChanges(ctx context.Context, query string) ([]*gerrit.ChangeInfo, error) {
+	head, err := g.ReadBranchHead(ctx, "net", "master")
+	if err != nil {
+		return nil, err
+	}
+	commits, err := g.ListCommits(ctx, "net", head, g.base)
+	if err != nil {
+		return nil, err
+	}
+	var topic string
+	if len(commits) != 0 {
+		b, err := os.ReadFile(g.topicFile)
+		if err != nil {
+			return nil, err
+		}
+		topic = string(b)
+	}
+	for i, c := range slices.Backward(commits) {
+		matches := changeIDRe.FindStringSubmatch(c.Message)
+		if len(matches) != 2 {
+			return nil, fmt.Errorf("published commit %s has no Change-Id", c.Commit)
+		}
+		num := 558675 + len(commits) - 1 - i
+		key := fmt.Sprintf("net~%d", num)
+		g.AddChange("net", key, &gerrit.ChangeInfo{
+			ID:              key,
+			ChangeID:        matches[1],
+			ChangeNumber:    num,
+			Branch:          "master",
+			Topic:           topic,
+			Status:          gerrit.ChangeStatusMerged,
+			CurrentRevision: c.Commit,
+		}, c.Message)
+	}
+	return g.FakeGerrit.QueryChanges(ctx, query)
 }
 
 type fakePrivXGitHub struct {
@@ -79,43 +124,6 @@ func (g *fakePrivXGerrit) MoveChange(ctx context.Context, changeID string, branc
 		return gerrit.ChangeInfo{}, NewGerritHTTPError(http.StatusConflict, "Change is already destined for the specified branch\n")
 	}
 	ci.Branch = branch
-	return *ci, nil
-}
-
-func (g *fakePrivXGerrit) RebaseChange(ctx context.Context, changeID string, baseRev string) (gerrit.ChangeInfo, error) {
-	ci, ok := g.changes[changeID]
-	if !ok {
-		return gerrit.ChangeInfo{}, NewGerritHTTPError(http.StatusNotFound, fmt.Sprintf("change %s not found\n", changeID))
-	}
-	if baseRev == "" && ci.Branch != "" {
-		g.changesMu.Lock()
-		base, hasBase := g.clBases[changeID]
-		g.changesMu.Unlock()
-		if hasBase {
-			project := ci.Project
-			if repo, err := g.repo(project); err == nil {
-				if head, err := repo.dir.RunCommand(ctx, "rev-parse", ci.Branch); err == nil {
-					if base == strings.TrimSpace(string(head)) {
-						return gerrit.ChangeInfo{}, NewGerritHTTPError(http.StatusConflict, "Change is already up to date.\n")
-					}
-				}
-			}
-		}
-	}
-	if baseRev != "" {
-		g.changesMu.Lock()
-		g.clBases[changeID] = baseRev
-		g.changesMu.Unlock()
-	} else if ci.Branch != "" {
-		project := ci.Project
-		if repo, err := g.repo(project); err == nil {
-			if head, err := repo.dir.RunCommand(ctx, "rev-parse", ci.Branch); err == nil {
-				g.changesMu.Lock()
-				g.clBases[changeID] = strings.TrimSpace(string(head))
-				g.changesMu.Unlock()
-			}
-		}
-	}
 	return *ci, nil
 }
 
@@ -206,8 +214,15 @@ func TestPrivXPatch(t *testing.T) {
 		pubRepo := NewFakeRepo(t, "net")
 		masterHead := pubRepo.CommitOnBranch("master", map[string]string{"go.mod": "module golang.org/x/net\n\ngo 1.24"})
 		pubRepo.runGit("tag", "v1.0.0")
+		topicFile := filepath.Join(t.TempDir(), "topic")
 		pubRepo.SetHook("post-receive", `#!/bin/bash -eu
 read old new refname
+case "$refname" in
+refs/for/master%topic=relui-*,l=Auto-Submit+1,l=Commit-Queue+1) ;;
+*) exit 1 ;;
+esac
+topic="${refname#*%topic=}"
+printf '%s' "${topic%%,*}" > `+fmt.Sprintf("%q", topicFile)+`
 n=$(git rev-list --count refs/heads/master.."$new")
 git update-ref refs/heads/master "$new"
 echo "Resolving deltas: 100% (5/5)"
@@ -269,28 +284,9 @@ echo`)
 		p := &PrivXPatch{
 			Git:           &Git{},
 			PrivateGerrit: privGerrit,
-			PublicGerrit:  pubGerrit,
+			PublicGerrit:  &fakePrivXPublicGerrit{FakeGerrit: pubGerrit, base: masterHead, topicFile: topicFile},
 			GitHub:        orderedGH,
-			ApproveAction: func(ctx *wf.TaskContext) error {
-				if ctx.TaskName != "Wait to Announce" {
-					return nil
-				}
-				out, err := pubRepo.dir.RunCommand(ctx, "log", "--reverse", "--format=%(trailers:key=Change-Id,valueonly)", masterHead+"..refs/heads/master")
-				if err != nil {
-					return err
-				}
-				for i, changeID := range strings.Fields(string(out)) {
-					key := fmt.Sprintf("net~%d", 558675+i)
-					pubGerrit.AddChange("net", key, &gerrit.ChangeInfo{
-						ID:           key,
-						ChangeID:     changeID,
-						ChangeNumber: 558675 + i,
-						Branch:       "master",
-						Status:       gerrit.ChangeStatusMerged,
-					}, "")
-				}
-				return nil
-			},
+			ApproveAction: func(ctx *wf.TaskContext) error { return nil },
 			SendMail: func(_ *wf.TaskContext, mh MailHeader, mc MailContent) error {
 				announcementHeader, announcementMessage = mh, mc
 				return nil
@@ -710,11 +706,12 @@ func TestMoveAndRebaseAllRebaseSuccess(t *testing.T) {
 		}
 
 		privGerrit.changes["1111"] = &gerrit.ChangeInfo{
-			ID:          "1111",
-			ChangeID:    "1111",
-			Project:     "net",
-			Branch:      "public",
-			Submittable: true,
+			ID:           "1111",
+			ChangeNumber: 1111,
+			ChangeID:     "1111",
+			Project:      "net",
+			Branch:       "public",
+			Submittable:  true,
 		}
 		privGerrit.AddChange("net", "1111", privGerrit.changes["1111"], "net/http2: fix 1111\n\nChange-Id: I1111")
 		privGerrit.changesMu.Lock()
@@ -739,11 +736,15 @@ func TestMoveAndRebaseAllRebaseSuccess(t *testing.T) {
 			Changes: []*gerrit.ChangeInfo{privGerrit.changes["1111"]},
 		}}
 
-		result, err := MoveAndRebaseAll(ctx, privGerrit, Checkpoint{Branch: "checkpoint-test"}, patches)
+		plan, err := PlanPrivateChanges(ctx, privGerrit, patches)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := MoveAndRebaseAll(ctx, privGerrit, Checkpoint{Branch: "checkpoint-test"}, plan)
 		if err != nil {
 			t.Fatalf("MoveAndRebaseAll: %v", err)
 		}
-		if len(result) != 1 || len(result[0].Changes) != 1 {
+		if len(result) != 1 || len(result[0]) != 1 {
 			t.Fatalf("unexpected result shape: %v", result)
 		}
 	})
@@ -762,11 +763,12 @@ func TestMoveAndRebaseAllMoveAlreadyDestined(t *testing.T) {
 		}
 
 		privGerrit.changes["1111"] = &gerrit.ChangeInfo{
-			ID:          "1111",
-			ChangeID:    "1111",
-			Project:     "net",
-			Branch:      "checkpoint-test",
-			Submittable: true,
+			ID:           "1111",
+			ChangeNumber: 1111,
+			ChangeID:     "1111",
+			Project:      "net",
+			Branch:       "checkpoint-test",
+			Submittable:  true,
 		}
 		privGerrit.AddChange("net", "1111", privGerrit.changes["1111"], "net/http2: fix 1111\n\nChange-Id: I1111")
 		publicHead, err := netRepo.dir.RunCommand(context.Background(), "rev-parse", "public")
@@ -783,11 +785,15 @@ func TestMoveAndRebaseAllMoveAlreadyDestined(t *testing.T) {
 			Changes: []*gerrit.ChangeInfo{privGerrit.changes["1111"]},
 		}}
 
-		result, err := MoveAndRebaseAll(ctx, privGerrit, Checkpoint{Branch: "checkpoint-test"}, patches)
+		plan, err := PlanPrivateChanges(ctx, privGerrit, patches)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := MoveAndRebaseAll(ctx, privGerrit, Checkpoint{Branch: "checkpoint-test"}, plan)
 		if err != nil {
 			t.Fatalf("MoveAndRebaseAll with already-destined CL: %v", err)
 		}
-		if len(result) != 1 || len(result[0].Changes) != 1 {
+		if len(result) != 1 || len(result[0]) != 1 {
 			t.Fatalf("unexpected result shape: %v", result)
 		}
 	})
@@ -810,11 +816,11 @@ func TestCreateCherryPickChangeIDUniqueness(t *testing.T) {
 		}, "fix\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\n")
 
 		ctx := context.Background()
-		first, _, err := fg.CreateCherryPick(ctx, "orig", "dest", "msg")
+		first, _, err := fg.CreateCherryPick(ctx, "orig", "dest", "msg", "", "")
 		if err != nil {
 			t.Fatalf("first CreateCherryPick: %v", err)
 		}
-		again, _, err := fg.CreateCherryPick(ctx, "orig", "dest", "msg2")
+		again, _, err := fg.CreateCherryPick(ctx, "orig", "dest", "msg2", "", "")
 		if err != nil {
 			t.Fatalf("CreateCherryPick onto open change: %v", err)
 		}
@@ -829,12 +835,10 @@ func TestCreateCherryPickChangeIDUniqueness(t *testing.T) {
 			t.Fatalf("SubmitChange: %v", err)
 		}
 		for _, status := range []string{gerrit.ChangeStatusMerged, gerrit.ChangeStatusAbandoned} {
-			ci, err := fg.GetChange(ctx, first.ID)
-			if err != nil {
+			if err := fg.UpdateChange(first.ID, func(ci *gerrit.ChangeInfo) { ci.Status = status }); err != nil {
 				t.Fatal(err)
 			}
-			ci.Status = status
-			_, _, err = fg.CreateCherryPick(ctx, "orig", "dest", "msg3")
+			_, _, err = fg.CreateCherryPick(ctx, "orig", "dest", "msg3", "", "")
 			if err == nil {
 				t.Fatalf("CreateCherryPick onto %s change: got nil error, want rejection", status)
 			}
@@ -847,7 +851,7 @@ func TestCreateCherryPickChangeIDUniqueness(t *testing.T) {
 			}
 		}
 
-		other, _, err := fg.CreateCherryPick(ctx, "orig", "other-dest", "msg")
+		other, _, err := fg.CreateCherryPick(ctx, "orig", "other-dest", "msg", "", "")
 		if err != nil {
 			t.Fatalf("CreateCherryPick onto a different branch: %v", err)
 		}

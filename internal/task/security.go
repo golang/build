@@ -6,6 +6,7 @@ package task
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -44,71 +45,190 @@ func insertRiders(message, riders string) string {
 	return message + "\n\n" + riders + "\n"
 }
 
-func MoveAndRebase(ctx *wf.TaskContext, client GerritClient, changeID, branch string) (*gerrit.ChangeInfo, error) {
-	ci, err := client.GetChange(ctx, changeID)
+// PlanPrivateChanges prepares a [SecurityPlan] from the snapshotted relationships
+// various patch owner(s) might upload.
+//
+// The common case is a degenerate tree of size N, where N is the number of
+// one-to-one [SecurityPatch] and CL.
+func PlanPrivateChanges(ctx *wf.TaskContext, client GerritClient, patches []*PatchChanges) (SecurityPlan, error) {
+	nodes, byRevision, err := fetchPrivateChanges(ctx, client, patches)
 	if err != nil {
-		return nil, err
+		return SecurityPlan{}, err
 	}
-	// TODO(nealpatel): Think through how to
-	// deal with this footgun.
-	//
-	// For patches that specify DeploymentMap,
-	// this implies that a trusted patch owner
-	// who accidentally submits will cause the
-	// workflow to be blind: The workflow thinks
-	// it landed on the target branch but it only
-	// landed on the `-staging` branch.
-	if ci.Status == gerrit.ChangeStatusMerged {
-		ctx.Printf("CL %d is already merged on %s; skipping", ci.ChangeNumber, ci.Branch)
-		return ci, nil
-	}
-	movedCI, err := client.MoveChange(ctx, ci.ID, branch)
+	roots, child, err := linkPrivateChanges(ctx, client, nodes, byRevision)
 	if err != nil {
-		var httpErr *gerrit.HTTPError
-		if !errors.As(err, &httpErr) || httpErr.Res.StatusCode != http.StatusConflict || string(httpErr.Body) != "Change is already destined for the specified branch\n" {
-			return nil, err
+		return SecurityPlan{}, err
+	}
+	var plan SecurityPlan
+	visited := map[*PlannedChange]bool{}
+	for _, root := range roots {
+		var chain ChangeChain
+		for node := root; node != nil && !visited[node]; node = child[node] {
+			visited[node] = true
+			chain.Changes = append(chain.Changes, *node)
 		}
-		ctx.Printf("CL %d is already on %s", ci.ChangeNumber, branch)
-	} else {
-		ctx.Printf("CL %d moved from %s to %s", ci.ChangeNumber, ci.Branch, branch)
-		ci = &movedCI
+		plan.Chains = append(plan.Chains, chain)
 	}
-	rebasedCI, err := client.RebaseChange(ctx, ci.ID, "")
-	if err != nil {
-		var httpErr *gerrit.HTTPError
-		if !errors.As(err, &httpErr) || httpErr.Res.StatusCode != http.StatusConflict || string(httpErr.Body) != "Change is already up to date.\n" {
-			return nil, err
-		}
-		ctx.Printf("CL %d is already up to date with %s", ci.ChangeNumber, branch)
-	} else {
-		ci = &rebasedCI
-		ctx.Printf("CL %d rebased onto %s", ci.ChangeNumber, branch)
+	if len(visited) != len(nodes) {
+		return SecurityPlan{}, fmt.Errorf("security changes contain a cycle; resolve manually")
 	}
-	return ci, nil
+	return plan, nil
 }
 
-func MoveAndRebaseAll(ctx *wf.TaskContext, client GerritClient, cp Checkpoint, patches []*PatchChanges) ([]*PatchChanges, error) {
+type SecurityPlan struct {
+	Chains []ChangeChain
+}
+
+type ChangeChain struct {
+	Changes []PlannedChange
+}
+
+type PlannedChange struct {
+	WorkInProgress bool
+	Patch          *relmeta.SecurityPatch
+	Change         *gerrit.ChangeInfo
+}
+
+func fetchPrivateChanges(ctx *wf.TaskContext, client GerritClient, patches []*PatchChanges) ([]*PlannedChange, map[string]*PlannedChange, error) {
+	var nodes []*PlannedChange
+	byRevision := map[string]*PlannedChange{}
+	owned := map[int]bool{}
 	for _, p := range patches {
-		var riders string
-		if len(p.Patch.DeploymentMap) == 0 {
-			var err error
-			if riders, err = securityRiders(p.Patch); err != nil {
-				return nil, err
+		if !p.Patch.ManuallyDeployed() {
+			if _, err := securityRiders(p.Patch); err != nil {
+				return nil, nil, err
 			}
 		}
-		for i, ci := range p.Changes {
-			ci, err := MoveAndRebase(ctx, client, ci.ID, cp.Branch)
+		for _, change := range p.Changes {
+			ci, err := client.GetChange(ctx, change.ID, gerrit.QueryChangesOpt{Fields: []string{"ALL_REVISIONS", "CURRENT_COMMIT"}})
+			if err != nil {
+				return nil, nil, err
+			}
+			if owned[ci.ChangeNumber] || ci.Status == gerrit.ChangeStatusAbandoned {
+				return nil, nil, fmt.Errorf("duplicate ownership or abandoned CL %s; resolve manually", ci.ID)
+			}
+			owned[ci.ChangeNumber] = true
+			r := ci.Revisions[ci.CurrentRevision]
+			if r.Commit == nil || len(r.Commit.Parents) != 1 {
+				return nil, nil, fmt.Errorf("CL %s has missing or nonlinear ancestry; resolve manually", ci.ID)
+			}
+			node := &PlannedChange{Patch: p.Patch, Change: ci, WorkInProgress: ci.WorkInProgress}
+			nodes = append(nodes, node)
+			for sha := range ci.Revisions {
+				if byRevision[sha] != nil {
+					return nil, nil, fmt.Errorf("revision %s belongs to multiple CLs; resolve manually", sha)
+				}
+				byRevision[sha] = node
+			}
+		}
+	}
+	return nodes, byRevision, nil
+}
+
+func linkPrivateChanges(ctx *wf.TaskContext, client GerritClient, nodes []*PlannedChange, byRevision map[string]*PlannedChange) ([]*PlannedChange, map[*PlannedChange]*PlannedChange, error) {
+	child := map[*PlannedChange]*PlannedChange{}
+	var roots []*PlannedChange
+	for _, node := range nodes {
+		ci := node.Change
+		var baseline []string
+		if ci.Status == gerrit.ChangeStatusMerged {
+			baseline = append(baseline, ci.CurrentRevision)
+		}
+		parent := ci.Revisions[ci.CurrentRevision].Commit.Parents[0].CommitID
+		if p := byRevision[parent]; p != nil {
+			if child[p] != nil || p.Change.Project != ci.Project || p.Change.Branch != ci.Branch || (p.Change.Status != gerrit.ChangeStatusMerged && ci.Status == gerrit.ChangeStatusMerged) {
+				return nil, nil, fmt.Errorf("CL %s has a fork or incompatible prerequisite; resolve manually", ci.ID)
+			}
+			child[p] = node
+		} else {
+			roots = append(roots, node)
+			baseline = append(baseline, parent)
+		}
+		if len(baseline) != 0 {
+			refs, err := client.GetCommitsInRefs(ctx, ci.Project, baseline, []string{"refs/heads/public"})
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, commit := range baseline {
+				if !slices.Contains(refs[commit], "refs/heads/public") {
+					return nil, nil, fmt.Errorf("CL %s revision or prerequisite %s is outside public; include missing prerequisites or resolve manually", ci.ID, commit)
+				}
+			}
+		}
+	}
+	return roots, child, nil
+}
+
+// MoveAndRebase moves and rebases an unmerged change onto branch.
+func MoveAndRebase(ctx *wf.TaskContext, client GerritClient, changeID, branch string) (*gerrit.ChangeInfo, error) {
+	ci, err := client.GetChange(ctx, changeID)
+	if err != nil || ci.Status == gerrit.ChangeStatusMerged {
+		return ci, err
+	}
+	if ci.Branch != branch {
+		moved, err := client.MoveChange(ctx, ci.ID, branch)
+		if err != nil {
+			return nil, err
+		}
+		ci = &moved
+	}
+	rebased, err := client.RebaseChange(ctx, ci.ID, "")
+	if err != nil {
+		var httpErr *gerrit.HTTPError
+		if errors.As(err, &httpErr) && httpErr.Res.StatusCode == http.StatusConflict && string(httpErr.Body) == "Change is already up to date.\n" {
+			return ci, nil
+		}
+		return nil, err
+	}
+	return &rebased, nil
+}
+
+// MoveAndRebaseAll prepares the chains in plan on the checkpoint branch.
+func MoveAndRebaseAll(ctx *wf.TaskContext, client GerritClient, cp Checkpoint, plan SecurityPlan) ([][]*gerrit.ChangeInfo, error) {
+	var chains [][]*gerrit.ChangeInfo
+	for _, chain := range plan.Chains {
+		if len(chain.Changes) == 0 {
+			continue
+		}
+		first := chain.Changes[0].Change
+		var changes []*gerrit.ChangeInfo
+		for _, change := range chain.Changes {
+			ci, err := client.GetChange(ctx, strconv.Itoa(change.Change.ChangeNumber))
 			if err != nil {
 				return nil, err
 			}
+			if ci.Status != gerrit.ChangeStatusMerged {
+				if err := client.MarkWorkInProgress(ctx, ci.ID); err != nil {
+					return nil, err
+				}
+			}
+			changes = append(changes, ci)
+		}
+		topic := SecurityTopic(ctx, first.Project, cp.Branch, strconv.Itoa(first.ChangeNumber))
+		tip := ""
+		for i, ci := range changes {
 			if ci.Status == gerrit.ChangeStatusMerged {
-				p.Changes[i] = ci
 				continue
 			}
-			if riders == "" {
-				ctx.Printf("CL %d is manually deployed; leaving commit message as-is", ci.ChangeNumber)
-				p.Changes[i] = ci
+			if ci.Branch != cp.Branch {
+				moved, err := client.MoveChange(ctx, ci.ID, cp.Branch)
+				if err != nil {
+					return nil, err
+				}
+				*ci = moved
+			}
+			tip = ci.ID
+			if err := client.SetTopic(ctx, ci.ID, topic); err != nil {
+				return nil, err
+			}
+			ci.Topic = topic
+			p := chain.Changes[i].Patch
+			if p.ManuallyDeployed() {
 				continue
+			}
+			riders, err := securityRiders(p)
+			if err != nil {
+				return nil, err
 			}
 			cm, err := client.GetCommitMessage(ctx, ci.ID)
 			if err != nil {
@@ -119,13 +239,44 @@ func MoveAndRebaseAll(ctx *wf.TaskContext, client GerritClient, cp Checkpoint, p
 					return nil, err
 				}
 				ctx.Printf("CL %d: inserted riders", ci.ChangeNumber)
-			} else {
-				ctx.Printf("CL %d already has riders", ci.ChangeNumber)
 			}
-			p.Changes[i] = ci
+		}
+		if tip != "" {
+			if _, err := client.RebaseChain(ctx, tip); err != nil {
+				var httpErr *gerrit.HTTPError
+				if !errors.As(err, &httpErr) || httpErr.Res.StatusCode != http.StatusConflict {
+					return nil, err
+				}
+				switch string(httpErr.Body) {
+				case "Change is already up to date.\n", "The whole chain is already up to date.\n":
+				default:
+					return nil, err
+				}
+			}
+		}
+		if err := CheckSubmittedTogether(ctx, client, changes); err != nil {
+			return nil, err
+		}
+		for _, change := range chain.Changes {
+			if change.WorkInProgress {
+				continue
+			}
+			ci, err := client.GetChange(ctx, strconv.Itoa(change.Change.ChangeNumber), gerrit.QueryChangesOpt{Fields: []string{"CURRENT_REVISION"}})
+			if err != nil {
+				return nil, err
+			}
+			conflicts := ci.Revisions[ci.CurrentRevision].Conflicts
+			if ci.Status != gerrit.ChangeStatusMerged && ci.WorkInProgress && (conflicts == nil || !conflicts.ContainsConflicts) {
+				if err := client.MarkReady(ctx, ci.ID); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if len(changes) != 0 {
+			chains = append(chains, changes)
 		}
 	}
-	return patches, nil
+	return chains, nil
 }
 
 var (
@@ -139,7 +290,7 @@ func PrivateChangeURL[T int | string](project string, clNum T) string {
 }
 
 func DeployedChangelists(p *relmeta.SecurityPatch, project, branch string) []string {
-	if len(p.DeploymentMap) == 0 {
+	if !p.ManuallyDeployed() {
 		return p.Changelists
 	}
 	var cls []string
@@ -152,7 +303,7 @@ func DeployedChangelists(p *relmeta.SecurityPatch, project, branch string) []str
 }
 
 func DeployedSymbols(p *relmeta.SecurityPatch, xrepo bool) []string {
-	if len(p.DeploymentMap) == 0 {
+	if !p.ManuallyDeployed() {
 		return p.Symbols
 	}
 	var syms []string
@@ -165,7 +316,7 @@ func DeployedSymbols(p *relmeta.SecurityPatch, xrepo bool) []string {
 }
 
 func CheckDeploymentMap(p *relmeta.SecurityPatch, project string, branches []string) error {
-	if len(p.DeploymentMap) == 0 {
+	if !p.ManuallyDeployed() {
 		return nil
 	}
 	for _, clURL := range p.Changelists {
@@ -225,7 +376,7 @@ func CheckPrivateChanges(ctx *wf.TaskContext, client GerritClient, project strin
 				if err != nil {
 					return nil, err
 				}
-				if len(p.DeploymentMap) != 0 {
+				if p.ManuallyDeployed() {
 					if err := checkManualRiders(p, "public", cm, backports); err != nil {
 						lintErrs = append(lintErrs, fmt.Errorf("change %s: %w", PrivateChangeURL(project, num), err))
 					}
@@ -304,42 +455,119 @@ func checkManualRiders(p *relmeta.SecurityPatch, branch, message string, backpor
 	return errors.Join(errs...)
 }
 
-func SubmitPrivateChanges(ctx *wf.TaskContext, client GerritClient, project string, patches []*PatchChanges) ([]*PatchChanges, error) {
-	if _, err := AwaitCondition(ctx, 10*time.Second, func() (string, bool, error) {
-		var blocking []string
-		for _, p := range patches {
-			for i, change := range p.Changes {
-				if change.Status == gerrit.ChangeStatusMerged {
-					continue
-				}
-				ci, err := client.GetChange(ctx, change.ID, gerrit.QueryChangesOpt{Fields: []string{"SUBMITTABLE"}})
-				if err != nil {
-					return "", false, err
-				}
-				if ci.Status == gerrit.ChangeStatusMerged {
-					p.Changes[i] = ci
-					continue
-				}
-				if !ci.Submittable {
-					blocking = append(blocking, PrivateChangeURL(project, ci.ChangeNumber))
-					continue
-				}
-				submitted, err := client.SubmitChange(ctx, ci.ID)
-				if err != nil {
-					return "", false, err
-				}
-				p.Changes[i] = &submitted
-			}
+// SecurityTopic returns a workflow-scoped topic for a change chain.
+func SecurityTopic(ctx *wf.TaskContext, project, branch, chain string) string {
+	return fmt.Sprintf("relui-%s-%x", ctx.WorkflowID, sha256.Sum256([]byte(fmt.Sprintf("%q %q %q", project, branch, chain))))
+}
+
+// CheckSubmittedTogether verifies the exact submission closure of changes.
+func CheckSubmittedTogether(ctx context.Context, client GerritClient, changes []*gerrit.ChangeInfo) error {
+	var open []*gerrit.ChangeInfo
+	for _, ci := range changes {
+		if ci.Status != gerrit.ChangeStatusMerged {
+			open = append(open, ci)
 		}
-		if len(blocking) == 0 {
-			return "", true, nil
-		}
-		ctx.Printf("awaiting non-submittable CL(s): %s", strings.Join(blocking, ", "))
-		return "", false, nil
-	}); err != nil {
-		return nil, err
 	}
-	return patches, nil
+	if len(open) == 0 {
+		return nil
+	}
+	first := open[0]
+	want := map[int]bool{}
+	for _, ci := range open {
+		if ci.Topic == "" || ci.Topic != first.Topic || ci.Project != first.Project || ci.Branch != first.Branch || ci.ChangeNumber <= 0 || want[ci.ChangeNumber] || ci.Status == gerrit.ChangeStatusAbandoned {
+			return fmt.Errorf("invalid security submission group containing %s", ci.ID)
+		}
+		want[ci.ChangeNumber] = true
+	}
+	info, err := client.GetSubmittedTogether(ctx, first.ID)
+	if err != nil {
+		return err
+	}
+	if info.NonVisibleChanges != 0 {
+		return fmt.Errorf("topic %s includes %d non-visible changes", first.Topic, info.NonVisibleChanges)
+	}
+	if len(open) == 1 && len(info.Changes) == 0 {
+		return nil
+	}
+	for _, ci := range info.Changes {
+		if ci.Project != first.Project || ci.Branch != first.Branch || ci.Topic != first.Topic || !want[ci.ChangeNumber] {
+			return fmt.Errorf("unexpected submitted_together member %s for topic %s", ci.ID, first.Topic)
+		}
+		delete(want, ci.ChangeNumber)
+	}
+	if len(want) != 0 {
+		return fmt.Errorf("submitted_together omitted %d intended members of topic %s", len(want), first.Topic)
+	}
+	return nil
+}
+
+// SubmitChanges waits for and submits complete change chains.
+// If markReady is set, work-in-progress changes that have no
+// conflicts are first marked ready for review.
+func SubmitChanges(ctx *wf.TaskContext, client GerritClient, chains [][]*gerrit.ChangeInfo, markReady bool) error {
+	submitted := map[string]bool{}
+	_, err := AwaitCondition(ctx, 10*time.Second, func() (string, bool, error) {
+		remaining := 0
+		for _, changes := range chains {
+			var open []*gerrit.ChangeInfo
+			allReady := true
+			for _, change := range changes {
+				ci, err := client.GetChange(ctx, change.ID, gerrit.QueryChangesOpt{Fields: []string{"SUBMITTABLE", "CURRENT_REVISION"}})
+				if err != nil {
+					return "", false, err
+				}
+				*change = *ci
+				ci = change
+				if ci.Status == gerrit.ChangeStatusMerged {
+					continue
+				}
+				remaining++
+				open = append(open, ci)
+			}
+			if len(open) == 0 || submitted[open[0].Topic] {
+				continue
+			}
+			if err := CheckSubmittedTogether(ctx, client, changes); err != nil {
+				return "", false, err
+			}
+			for _, ci := range open {
+				conflicts := ci.Revisions[ci.CurrentRevision].Conflicts
+				if markReady && ci.WorkInProgress && (conflicts == nil || !conflicts.ContainsConflicts) {
+					var httpErr *gerrit.HTTPError
+					if err := client.MarkReady(ctx, ci.ID); err != nil {
+						if !errors.As(err, &httpErr) || httpErr.Res.StatusCode != http.StatusForbidden {
+							return "", false, err
+						}
+						ctx.Printf("CL %s must be marked ready by its patch owner", ci.ID)
+					} else {
+						ci.WorkInProgress = false
+					}
+				}
+				allReady = allReady && ci.Submittable && !ci.WorkInProgress && ci.Status != gerrit.ChangeStatusAbandoned
+			}
+			if !allReady {
+				continue
+			}
+			ctx.DisableRetries()
+			if _, err := client.SubmitChange(ctx, open[0].ID); err != nil {
+				return "", false, err
+			}
+			submitted[open[0].Topic] = true
+			for _, ci := range open {
+				current, err := client.GetChange(ctx, ci.ID)
+				if err != nil {
+					return "", false, err
+				}
+				*ci = *current
+				if current.Status == gerrit.ChangeStatusMerged {
+					remaining--
+				}
+			}
+			ctx.Printf("Submitted topic %s; awaiting all %d members MERGED", open[0].Topic, len(open))
+		}
+		return "", remaining == 0, nil
+	})
+	return err
 }
 
 func AwaitSubmitted(ctx *wf.TaskContext, client GerritClient, changeIDs []string) error {

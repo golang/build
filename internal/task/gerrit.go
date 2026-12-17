@@ -100,18 +100,24 @@ type GerritClient interface {
 	// SubmitChange submits a specific change.
 	SubmitChange(ctx context.Context, changeID string) (gerrit.ChangeInfo, error)
 
+	GetSubmittedTogether(context.Context, string) (gerrit.SubmittedTogetherInfo, error)
+	SetTopic(context.Context, string, string) error
+	MarkWorkInProgress(context.Context, string) error
+	StartTrybots(context.Context, string) error
+
 	// SetHashtags modifies the hashtags for a CL.
 	SetHashtags(ctx context.Context, changeID string, hashtags gerrit.HashtagsInput) error
 
 	// CreateCherryPick creates a cherry-pick change from a Gerrit change.
 	//
-	// If no merge conflicts exist, it starts trybots; if commitMessage is
-	// provided, it is updated; otherwise, is is taken from the original change.
-	CreateCherryPick(ctx context.Context, changeID string, branch string, commitMessage string) (_ gerrit.ChangeInfo, conflicts bool, _ error)
+	// If commitMessage is provided, it is updated; otherwise, it is taken
+	// from the original change.
+	CreateCherryPick(ctx context.Context, changeID string, branch string, commitMessage string, base string, topic string) (_ gerrit.ChangeInfo, conflicts bool, _ error)
 
 	// RebaseChange rebases a change onto a base revision. If revision is empty,
 	// the change is rebased directly on top of the target branch.
 	RebaseChange(ctx context.Context, changeID string, revision string) (gerrit.ChangeInfo, error)
+	RebaseChain(ctx context.Context, changeID string) ([]*gerrit.ChangeInfo, error)
 	// MoveChange moves a change onto a new branch.
 	MoveChange(ctx context.Context, changeID string, branch string) (gerrit.ChangeInfo, error)
 	// GetRevisionActions retrieves revision actions.
@@ -466,23 +472,34 @@ func (c *RealGerritClient) SubmitChange(ctx context.Context, changeID string) (g
 	return c.Client.SubmitChange(ctx, changeID)
 }
 
-func (c *RealGerritClient) CreateCherryPick(ctx context.Context, changeID string, branch string, commitMessage string) (gerrit.ChangeInfo, bool, error) {
-	cpi := gerrit.CherryPickInput{Destination: branch, KeepReviewers: true, AllowConflicts: true, Message: commitMessage}
+func (c *RealGerritClient) CreateCherryPick(ctx context.Context, changeID string, branch string, commitMessage string, base string, topic string) (gerrit.ChangeInfo, bool, error) {
+	cpi := gerrit.CherryPickInput{Destination: branch, KeepReviewers: true, AllowConflicts: true, Message: commitMessage, Base: base, Topic: topic}
 	ci, err := c.Client.CherryPickRevision(ctx, changeID, "current", cpi)
 	if err != nil {
 		return gerrit.ChangeInfo{}, false, err
 	}
-	if ci.ContainsGitConflicts {
-		return ci, true, nil
-	}
-	if err := c.Client.SetReview(ctx, ci.ID, "current", gerrit.ReviewInput{
-		Labels: map[string]int{
-			"Commit-Queue": 1,
-		},
-	}); err != nil {
+	current, err := c.Client.GetChange(ctx, ci.ID, gerrit.QueryChangesOpt{Fields: []string{"CURRENT_REVISION"}})
+	if err != nil {
 		return gerrit.ChangeInfo{}, false, err
 	}
-	return ci, false, nil
+	ci.CurrentRevision = current.CurrentRevision
+	return ci, ci.ContainsGitConflicts, nil
+}
+
+func (c *RealGerritClient) StartTrybots(ctx context.Context, changeID string) error {
+	return c.Client.SetReview(ctx, changeID, "current", gerrit.ReviewInput{Labels: map[string]int{"Commit-Queue": 1}})
+}
+
+func (c *RealGerritClient) GetSubmittedTogether(ctx context.Context, changeID string) (gerrit.SubmittedTogetherInfo, error) {
+	return c.Client.GetSubmittedTogether(ctx, changeID)
+}
+
+func (c *RealGerritClient) SetTopic(ctx context.Context, changeID, topic string) error {
+	return c.Client.SetTopic(ctx, changeID, topic)
+}
+
+func (c *RealGerritClient) MarkWorkInProgress(ctx context.Context, changeID string) error {
+	return c.Client.MarkWorkInProgress(ctx, changeID)
 }
 
 func (c *RealGerritClient) MoveChange(ctx context.Context, changeID string, branch string) (gerrit.ChangeInfo, error) {
@@ -491,6 +508,10 @@ func (c *RealGerritClient) MoveChange(ctx context.Context, changeID string, bran
 
 func (c *RealGerritClient) RebaseChange(ctx context.Context, changeID string, base string) (gerrit.ChangeInfo, error) {
 	return c.Client.RebaseChange(ctx, changeID, gerrit.RebaseInput{Base: base, AllowConflicts: true})
+}
+
+func (c *RealGerritClient) RebaseChain(ctx context.Context, changeID string) ([]*gerrit.ChangeInfo, error) {
+	return c.Client.RebaseChain(ctx, changeID, gerrit.RebaseInput{AllowConflicts: true})
 }
 
 func (c *RealGerritClient) GetRevisionActions(ctx context.Context, changeID, revision string) (map[string]*gerrit.ActionInfo, error) {

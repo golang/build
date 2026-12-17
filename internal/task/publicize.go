@@ -47,8 +47,9 @@ func PublicizePrivateChanges(ctx *wf.TaskContext, in PublicizeParams) (changeIDs
 			git cherry-pick {startingHead}..{securityCommit}
 			git push {publicOrigin} HEAD:refs/for/{targetBranch}%l=Auto-Submit+1,l=TryBot-Bypass+1,r=reviewer@golang.org
 
-		Finally we parse out the newly created CL numbers and return those to be awaited for.
+		Finally we resolve the newly created CLs by Change-Id and return those to be awaited for.
 	*/
+	topic := SecurityTopic(ctx, in.Project, in.TargetBranch, "public")
 	if head, err := in.Public.ReadBranchHead(ctx, in.Project, in.TargetBranch); err != nil {
 		return nil, fmt.Errorf("reading public branch head (safe to retry this step): %w", err)
 	} else if head != in.StartingHead {
@@ -83,6 +84,9 @@ func PublicizePrivateChanges(ctx *wf.TaskContext, in PublicizeParams) (changeIDs
 		for _, c := range existingCLs {
 			ctx.Printf("• %s", ChangeLink(c))
 		}
+		if err := checkPublicizedTopic(ctx, in.Public, existingCLs, topic); err != nil {
+			return nil, err
+		}
 		return existingCLs, nil
 	}
 
@@ -91,48 +95,34 @@ func PublicizePrivateChanges(ctx *wf.TaskContext, in PublicizeParams) (changeIDs
 	}
 	ctx.Printf("cherry-picked")
 
-	var refspec strings.Builder
-	fmt.Fprintf(&refspec, "HEAD:refs/for/%s", in.TargetBranch)
-	sep := "%"
-	for i, l := range in.Labels {
-		if i != 0 {
-			sep = ","
-		}
-		fmt.Fprintf(&refspec, "%sl=%s", sep, l)
+	options := []string{"topic=" + topic}
+	for _, l := range in.Labels {
+		options = append(options, "l="+l)
 	}
 	reviewerEmails, err := coordinatorEmails(in.Reviewers)
 	if err != nil {
 		return nil, fmt.Errorf("resolving coordinator emails (safe to retry this step): %w", err)
 	}
-	for i, r := range reviewerEmails {
-		if i != 0 {
-			sep = ","
-		}
-		fmt.Fprintf(&refspec, "%sr=%s", sep, r)
+	for _, r := range reviewerEmails {
+		options = append(options, "r="+r)
 	}
+	refspec := fmt.Sprintf("HEAD:refs/for/%s%%%s", in.TargetBranch, strings.Join(options, ","))
 
 	// What's coming up next involves side-effects in external systems,
 	// so beyond this point of the task we want manual retries only, not automated ones.
 	ctx.DisableRetries()
 
-	ctx.Printf("pushing %s to %s", refspec.String(), publicOrigin)
-	gitPushOutput, err := repo.RunGitPush(ctx, publicOrigin, refspec.String())
-	if err != nil {
+	ctx.Printf("pushing %s to %s", refspec, publicOrigin)
+	if _, err := repo.RunCommand(ctx, "push", publicOrigin, refspec); err != nil {
 		return nil, fmt.Errorf("pushing security CLs to public Gerrit (manual intervention required): %w", err)
 	}
-	ctx.Printf("git push output:\n%s\n", gitPushOutput)
-
-	// Extract the CL numbers from the output using a simple regexp.
-	re := regexp.MustCompile(fmt.Sprintf(`https://go-review\.googlesource\.com/c/%s/\+/(\d+)`, regexp.QuoteMeta(in.Project)))
-	matches := re.FindAllSubmatch(gitPushOutput, -1)
-	if matches == nil {
-		return nil, fmt.Errorf("no matches for successful mail of CL in git push output:\n%s", gitPushOutput)
+	changeIDs, err = checkAlreadyPublicized(ctx, repo, in.Public, in.Project, in.TargetBranch, in.StartingHead, in.SecurityCommit)
+	if err != nil || len(changeIDs) == 0 {
+		return nil, fmt.Errorf("push succeeded but public CL lookup is incomplete (%v); inspect Gerrit before manually retrying; do not blindly repush", err)
 	}
-	for i, match := range matches {
-		if len(match) != 2 {
-			return nil, fmt.Errorf("bad match %d for successful mail of CL in git push output:\n%s", i, gitPushOutput)
-		}
-		changeIDs = append(changeIDs, in.Project+"~"+string(match[1]))
+
+	if err := checkPublicizedTopic(ctx, in.Public, changeIDs, topic); err != nil {
+		return nil, err
 	}
 	ctx.Printf("Mailed %d changes to await for:", len(changeIDs))
 	for _, c := range changeIDs {
@@ -140,6 +130,21 @@ func PublicizePrivateChanges(ctx *wf.TaskContext, in PublicizeParams) (changeIDs
 	}
 
 	return changeIDs, nil
+}
+
+func checkPublicizedTopic(ctx *wf.TaskContext, public GerritClient, ids []string, topic string) error {
+	var changes []*gerrit.ChangeInfo
+	for _, id := range ids {
+		ci, err := public.GetChange(ctx, id)
+		if err != nil {
+			return err
+		}
+		if ci.Topic != topic {
+			return fmt.Errorf("public CL %s has topic %q, want %q; inspect Gerrit before retrying", id, ci.Topic, topic)
+		}
+		changes = append(changes, ci)
+	}
+	return CheckSubmittedTogether(ctx, public, changes)
 }
 
 var changeIDRe = regexp.MustCompile(`(?m)^Change-Id: (I[0-9a-f]{40})$`)
@@ -156,57 +161,52 @@ func checkAlreadyPublicized(ctx *wf.TaskContext, repo *GitDir, public GerritClie
 	if err != nil {
 		return nil, fmt.Errorf("listing security commits: %w", err)
 	}
-	type commitChangeID struct {
-		hash     string
-		changeID string
-	}
-	var commits []commitChangeID
-	for entry := range strings.SplitSeq(strings.TrimRight(string(out), "\x00"), "\x00") {
+	var ids []string
+	seen := map[string]bool{}
+	for entry := range strings.SplitSeq(string(out), "\x00") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
 		}
 		hash, body, ok := strings.Cut(entry, " ")
-		if !ok {
-			continue
+		matches := changeIDRe.FindAllStringSubmatch(body, -1)
+		if !ok || len(matches) != 1 || strings.Count(body, "Change-Id:") != 1 || seen[matches[0][1]] {
+			return nil, fmt.Errorf("commit %s must have exactly one valid, distinct Change-Id (manual intervention required)", hash)
 		}
-		m := changeIDRe.FindStringSubmatch(body)
-		if m == nil {
-			continue
-		}
-		commits = append(commits, commitChangeID{hash: hash, changeID: m[1]})
+		seen[matches[0][1]] = true
+		ids = append(ids, matches[0][1])
 	}
-	if len(commits) == 0 {
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("no security commits to disclose (manual intervention required)")
+	}
+	var existing []string
+	for _, id := range ids {
+		ci, err := findPublicChange(ctx, public, project, targetBranch, id)
+		if err != nil {
+			return nil, err
+		}
+		if ci != nil {
+			existing = append(existing, fmt.Sprintf("%s~%d", project, ci.ChangeNumber))
+		}
+	}
+	if len(existing) != 0 && len(existing) != len(ids) {
+		return nil, fmt.Errorf("partial publicize detected: %d of %d security CLs exist (manual intervention required)", len(existing), len(ids))
+	}
+	return existing, nil
+}
+
+func findPublicChange(ctx *wf.TaskContext, public GerritClient, project, branch, id string) (*gerrit.ChangeInfo, error) {
+	results, err := public.QueryChanges(ctx, fmt.Sprintf("project:%s branch:%s change:%s -is:abandoned", project, branch, id))
+	if err != nil {
+		return nil, err
+	}
+	if len(results) == 0 {
 		return nil, nil
 	}
-
-	var (
-		found, queryErrors int
-		existingCLs        []string
-	)
-	for _, c := range commits {
-		results, err := public.QueryChanges(ctx,
-			fmt.Sprintf("project:%s branch:%s change:%s -is:abandoned", project, targetBranch, c.changeID))
-		if err != nil {
-			ctx.Printf("error querying public Gerrit for Change-Id %s (commit %.8s): %v", c.changeID, c.hash, err)
-			queryErrors++
-			continue
-		}
-		if len(results) > 0 {
-			found++
-			existingCLs = append(existingCLs, fmt.Sprintf("%s~%d", project, results[0].ChangeNumber))
-		}
+	if len(results) != 1 || results[0].ChangeNumber <= 0 || results[0].Project != project || results[0].Branch != branch || results[0].ChangeID != id || results[0].Status == gerrit.ChangeStatusAbandoned {
+		return nil, fmt.Errorf("ambiguous or mismatched public CL for %s on %s/%s (manual intervention required)", id, project, branch)
 	}
-	if queryErrors > 0 {
-		return nil, fmt.Errorf("querying public Gerrit for already-pushed CLs: %d of %d queries failed (manual intervention required)", queryErrors, len(commits))
-	}
-	if found > 0 && found < len(commits) {
-		return nil, fmt.Errorf("partial publicize detected: %d of %d security CLs already exist on public Gerrit; %d are missing (manual intervention required)", found, len(commits), len(commits)-found)
-	}
-	if found == len(commits) {
-		return existingCLs, nil
-	}
-	return nil, nil
+	return results[0], nil
 }
 
 func ResolveExternalChangelists(ctx *wf.TaskContext, private, public GerritClient, project string, patches []*relmeta.SecurityPatch) (map[string]string, error) {
@@ -220,25 +220,20 @@ func ResolveExternalChangelists(ctx *wf.TaskContext, private, public GerritClien
 			if !ok {
 				continue
 			}
-			msg, err := private.GetCommitMessage(ctx, num)
+			privateCI, err := private.GetChange(ctx, num)
 			if err != nil {
 				return nil, err
 			}
-			m := changeIDRe.FindStringSubmatch(msg)
-			if m == nil {
-				return nil, fmt.Errorf("private CL %s has no Change-Id footer (manual intervention required)", clURL)
+			id := privateCI.ChangeID
+			if len(id) != 41 || !changeIDRe.MatchString("Change-Id: "+id) {
+				return nil, fmt.Errorf("private CL %s has invalid Change-Id (manual intervention required)", clURL)
 			}
-			query := fmt.Sprintf("project:%s branch:master change:%s", project, m[1])
 			ci, err := AwaitCondition(ctx, time.Minute, func() (*gerrit.ChangeInfo, bool, error) {
-				results, err := public.QueryChanges(ctx, query)
-				if err != nil {
-					return nil, false, err
+				ci, err := findPublicChange(ctx, public, project, "master", id)
+				if ci == nil && err == nil {
+					ctx.Printf("awaiting public master CL for %s (Change-Id %s)", clURL, id)
 				}
-				if len(results) == 0 {
-					ctx.Printf("awaiting public master CL for %s (Change-Id %s)", clURL, m[1])
-					return nil, false, nil
-				}
-				return results[0], true, nil
+				return ci, ci != nil, err
 			})
 			if err != nil {
 				return nil, err

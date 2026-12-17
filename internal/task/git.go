@@ -123,24 +123,6 @@ func (g *GitDir) RunCommand(ctx context.Context, args ...string) ([]byte, error)
 	return g.git.run(ctx, g.dir, args...)
 }
 
-// RunGitPush runs a git push command with the given origin and refspec,
-// and returns the remote server's response on success.
-func (g *GitDir) RunGitPush(ctx context.Context, origin, refspec string) ([]byte, error) {
-	// We are unable to use repo.RunCommand here, because of strange I/O
-	// changes that git made. The messages sent by the remote are printed by
-	// git to stderr, and no matter what combination of options you pass it
-	// (--verbose, --porcelain, etc.), you cannot reasonably convince it to
-	// print those messages to stdout. Because of this we need to use the
-	// underlying repo.git.runGitStreamed method, so that we can inspect
-	// stderr in order to extract the new CL number that Gerrit sends us.
-	var stdout, stderr bytes.Buffer
-	err := g.git.runGitStreamed(ctx, &stdout, &stderr, g.dir, "push", origin, refspec)
-	if err != nil {
-		return nil, fmt.Errorf("git push failed: %v, stdout: %q stderr: %q", err, stdout.String(), stderr.String())
-	}
-	return stderr.Bytes(), nil
-}
-
 // Close cleans up the repository.
 func (g *GitDir) Close() error {
 	return os.RemoveAll(g.dir)

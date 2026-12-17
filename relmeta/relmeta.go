@@ -62,6 +62,13 @@ type SecurityPatch struct {
 	DeploymentMap map[string]string `yaml:"deployment_map,omitempty"`
 }
 
+// ManuallyDeployed reports whether the patch has a DeploymentMap,
+// meaning relui submits its CLs on the branches the map
+// lists instead of creating cherry-picks for them.
+func (p *SecurityPatch) ManuallyDeployed() bool {
+	return len(p.DeploymentMap) != 0
+}
+
 type GoSecurityTrack string
 
 const (

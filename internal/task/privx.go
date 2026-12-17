@@ -49,10 +49,11 @@ func (x *PrivXPatch) NewDefinition(tagx *TagXReposTasks) *wf.Definition {
 
 	rm := wf.Task2(wd, "Pull release milestone", FetchReleaseMilestone, privGerrit, milestoneNum)
 	patches := wf.Task3(wd, "Get changes for target x repo", x.FilterPatches, rm, targetRepo, availableRepos)
-	checkpoint := wf.Task3(wd, "Create checkpoint branch", CreateCheckpoint, privGerrit, targetRepo, wf.Const("public"))
-	patches = wf.Task3(wd, "Move and rebase all changes per x repo", MoveAndRebaseAll, privGerrit, checkpoint, patches)
-	patches = wf.Task3(wd, "Waiting for submissions", SubmitPrivateChanges, privGerrit, targetRepo, patches)
-	securityCommit := wf.Task3(wd, "Read checkpoint head", ReadCheckpointHead, privGerrit, targetRepo, checkpoint, wf.After(patches))
+	plan := wf.Task2(wd, "Plan private change chains", PlanPrivateChanges, privGerrit, patches)
+	checkpoint := wf.Task3(wd, "Create checkpoint branch", CreateCheckpoint, privGerrit, targetRepo, wf.Const("public"), wf.After(plan))
+	prepared := wf.Task3(wd, "Move and rebase all changes per x repo", MoveAndRebaseAll, privGerrit, checkpoint, plan)
+	submittedPrivate := wf.Action3(wd, "Waiting for submissions", SubmitChanges, privGerrit, prepared, wf.Const(false))
+	securityCommit := wf.Task3(wd, "Read checkpoint head", ReadCheckpointHead, privGerrit, targetRepo, checkpoint, wf.After(submittedPrivate))
 	// block for manual review before pushing changes to public
 	okayToDisclose := wf.Action0(wd, "Wait to disclose", x.ApproveAction, wf.After(securityCommit)) // TODO(nealpatel): Add warning text
 	disclosed := wf.Task3(wd, "Publish changes", x.PublishChanges, targetRepo, checkpoint, securityCommit, wf.After(okayToDisclose))

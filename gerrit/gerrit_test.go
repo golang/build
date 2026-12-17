@@ -339,3 +339,44 @@ func TestGetProjectTags(t *testing.T) {
 		}
 	}
 }
+
+func TestTopicMutationResponses(t *testing.T) {
+	for _, test := range []struct {
+		name, method, path, response string
+		call                         func(*Client) error
+	}{
+		{"wip", "POST", "/changes/123/wip", `""`, func(c *Client) error {
+			return c.MarkWorkInProgress(context.Background(), "123")
+		}},
+		{"topic", "PUT", "/changes/123/topic", `"security-topic"`, func(c *Client) error {
+			return c.SetTopic(context.Background(), "123", "security-topic")
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, status := range []int{http.StatusOK, http.StatusForbidden} {
+				t.Run(http.StatusText(status), func(t *testing.T) {
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method != test.method || r.URL.Path != test.path {
+							t.Errorf("request = %s %s, want %s %s", r.Method, r.URL.Path, test.method, test.path)
+						}
+						w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+						w.WriteHeader(status)
+						io.WriteString(w, ")]}'\n"+test.response+"\n")
+					}))
+					defer server.Close()
+					err := test.call(NewClient(server.URL, NoAuth))
+					if status == http.StatusOK {
+						if err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						var httpErr *HTTPError
+						if !errors.As(err, &httpErr) || httpErr.Res.StatusCode != status {
+							t.Errorf("error = %v, want HTTP %d", err, status)
+						}
+					}
+				})
+			}
+		})
+	}
+}
