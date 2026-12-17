@@ -675,6 +675,7 @@ func (x *TagXReposTasks) findMissingBuilders(ctx *wf.TaskContext, repo TagRepo, 
 
 func (x *TagXReposTasks) runMissingBuilders(ctx *wf.TaskContext, repo TagRepo, head string, builders map[string]bool) error {
 	wantBuilds := map[string]int64{}
+	var awaiting []string
 	for id := range builders {
 		buildID, err := x.BuildBucket.RunBuild(ctx, "ci", id, &buildbucketpb.GitilesCommit{
 			Host:    hostFromURL(x.Gerrit.GitilesURL()),
@@ -687,6 +688,11 @@ func (x *TagXReposTasks) runMissingBuilders(ctx *wf.TaskContext, repo TagRepo, h
 		}
 		wantBuilds[id] = buildID
 		ctx.Printf("%v: scheduled build %v", id, buildID)
+		awaiting = append(awaiting, fmt.Sprintf("%v (https://ci.chromium.org/b/%v)", id, buildID))
+	}
+	if len(awaiting) != 0 {
+		slices.Sort(awaiting)
+		ctx.Printf("Awaiting completion of build(s): %v", strings.Join(awaiting, ", "))
 	}
 	_, err := AwaitCondition(ctx, time.Minute, func() (string, bool, error) {
 		for builderID, buildID := range wantBuilds {
