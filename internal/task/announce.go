@@ -178,12 +178,38 @@ func (t AnnounceMailTasks) AnnounceRelease(ctx *workflow.TaskContext, kind Relea
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < time.Minute {
 		return SentMail{}, fmt.Errorf("insufficient time for announce release task; a minimum of a minute left on context is required")
 	}
+	r, err := newReleaseAnnouncement(kind, published, security, users)
+	if err != nil {
+		return SentMail{}, err
+	}
+	return t.generateAndSendAnnouncementMail(ctx, r)
+}
+
+// PreviewReleaseAnnouncement logs the proposed release email for the coordinator.
+func PreviewReleaseAnnouncement(ctx *workflow.TaskContext, kind ReleaseKind, published []Published, security, users []string) error {
+	r, err := newReleaseAnnouncement(kind, published, security, users)
+	if err != nil {
+		return err
+	}
+	return previewAnnouncement(ctx, r)
+}
+
+func previewAnnouncement(ctx *workflow.TaskContext, data any) error {
+	m, _, err := announcementMail(data)
+	if err != nil {
+		return err
+	}
+	ctx.Printf("Subject: %s\n\n%s", m.Subject, m.BodyText)
+	return nil
+}
+
+func newReleaseAnnouncement(kind ReleaseKind, published []Published, security, users []string) (releaseAnnouncement, error) {
 	if len(published) < 1 || len(published) > 2 {
-		return SentMail{}, fmt.Errorf("got %d published Go releases, AnnounceRelease supports only 1 or 2 at once", len(published))
+		return releaseAnnouncement{}, fmt.Errorf("got %d published Go releases, AnnounceRelease supports only 1 or 2 at once", len(published))
 	}
 	names, err := coordinatorFirstNames(users)
 	if err != nil {
-		return SentMail{}, err
+		return releaseAnnouncement{}, err
 	}
 
 	r := releaseAnnouncement{
@@ -196,7 +222,7 @@ func (t AnnounceMailTasks) AnnounceRelease(ctx *workflow.TaskContext, kind Relea
 		r.SecondaryVersion = published[1].Version
 	}
 
-	return t.generateAndSendAnnouncementMail(ctx, r)
+	return r, nil
 }
 
 // PreAnnounceRelease sends an email pre-announcing a Go release

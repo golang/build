@@ -562,7 +562,12 @@ func addCommTasks(
 	securityFixes, coordinators wf.Value[[]string], rm wf.Value[*relmeta.ReleaseMilestone],
 	checkpoint wf.Value[task.Checkpoint], patches wf.Value[[]*task.PatchChanges], securityReviewers wf.Value[[]string],
 ) {
-	okayToAnnounce := wf.Action0(wd, "Wait to Announce", build.ApproveAction, wf.After(published))
+	okayToAnnounce := wf.Action3(wd, "Wait to Announce", func(ctx *wf.TaskContext, releases []task.Published, fixes, users []string) error {
+		if err := task.PreviewReleaseAnnouncement(ctx, kind, releases, fixes, users); err != nil {
+			return err
+		}
+		return build.ApproveAction(ctx)
+	}, published, securityFixes, coordinators)
 
 	// Announce that a new Go release has been published.
 	sentMail := wf.Task4(wd, "mail-announcement", comm.AnnounceRelease, wf.Const(kind), published, securityFixes, coordinators, wf.After(okayToAnnounce))

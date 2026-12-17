@@ -62,7 +62,12 @@ func (x *PrivXPatch) NewDefinition(tagx *TagXReposTasks) *wf.Definition {
 	vulnerableAt := wf.Task1(wd, "Resolve vulnerable version", x.ResolveVulnerableVersion, tagged)
 
 	// wait for manual approval of the announcement message
-	okayToAnnounce := wf.Action0(wd, "Wait to Announce", x.ApproveAction, wf.After(tagged))
+	okayToAnnounce := wf.Action2(wd, "Wait to Announce", func(ctx *wf.TaskContext, tagged TagRepo, rm *relmeta.ReleaseMilestone) error {
+		if err := previewAnnouncement(ctx, newPrivXAnnouncement(tagged, rm)); err != nil {
+			return err
+		}
+		return x.ApproveAction(ctx)
+	}, tagged, rm)
 	sentMail := wf.Task2(wd, "Mail announcement", x.MailAnnouncement, tagged, rm, wf.After(okayToAnnounce))
 	announcementURL := wf.Task1(wd, "await-announcement", x.AwaitAnnounceMail, sentMail)
 	wf.Output(wd, "Announcement URL", announcementURL)
@@ -152,7 +157,7 @@ func (x *PrivXPatch) PublishChanges(ctx *wf.TaskContext, repoName string, cp Che
 	})
 }
 
-func (x *PrivXPatch) MailAnnouncement(ctx *wf.TaskContext, tagged TagRepo, rm *relmeta.ReleaseMilestone) (SentMail, error) {
+func newPrivXAnnouncement(tagged TagRepo, rm *relmeta.ReleaseMilestone) golangOrgXAnnouncement {
 	r := golangOrgXAnnouncement{
 		Module:  tagged.ModPath,
 		Version: tagged.NewerVersion,
@@ -164,7 +169,11 @@ func (x *PrivXPatch) MailAnnouncement(ctx *wf.TaskContext, tagged TagRepo, rm *r
 		r.Security = append(r.Security, p.ReleaseNote)
 	}
 
-	mc, keywords, err := announcementMail(r)
+	return r
+}
+
+func (x *PrivXPatch) MailAnnouncement(ctx *wf.TaskContext, tagged TagRepo, rm *relmeta.ReleaseMilestone) (SentMail, error) {
+	mc, keywords, err := announcementMail(newPrivXAnnouncement(tagged, rm))
 	if err != nil {
 		return SentMail{}, err
 	}

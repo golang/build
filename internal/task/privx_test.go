@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-github/v74/github"
+	"github.com/google/uuid"
 	"golang.org/x/build/gerrit"
 	wf "golang.org/x/build/internal/workflow"
 	"golang.org/x/build/internal/workflowtest"
@@ -201,6 +202,18 @@ security_patches:
       credits:
         - a very levitated gopher`
 
+type privXPreviewListener struct {
+	workflowtest.VerboseListener
+	preview workflowtest.CapturingLogger
+}
+
+func (l *privXPreviewListener) Logger(id uuid.UUID, task string) wf.Logger {
+	if task == "Wait to Announce" {
+		return &l.preview
+	}
+	return l.VerboseListener.Logger(id, task)
+}
+
 func TestPrivXPatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		smRepo := NewFakeRepo(t, "security-metadata")
@@ -281,12 +294,19 @@ echo`)
 
 		var announcementHeader MailHeader
 		var announcementMessage MailContent
+		listener := &privXPreviewListener{VerboseListener: workflowtest.VerboseListener{T: t}}
+		var previewAtApproval []string
 		p := &PrivXPatch{
 			Git:           &Git{},
 			PrivateGerrit: privGerrit,
 			PublicGerrit:  &fakePrivXPublicGerrit{FakeGerrit: pubGerrit, base: masterHead, topicFile: topicFile},
 			GitHub:        orderedGH,
-			ApproveAction: func(ctx *wf.TaskContext) error { return nil },
+			ApproveAction: func(ctx *wf.TaskContext) error {
+				if ctx.TaskName == "Wait to Announce" {
+					previewAtApproval = slices.Clone(listener.preview.Lines)
+				}
+				return nil
+			},
 			SendMail: func(_ *wf.TaskContext, mh MailHeader, mc MailContent) error {
 				announcementHeader, announcementMessage = mh, mc
 				return nil
@@ -312,7 +332,7 @@ echo`)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		workflowtest.Run(t, &wf.TaskContext{Context: ctx, Logger: &workflowtest.Logger{T: t}}, w, nil)
+		workflowtest.Run(t, ctx, w, listener)
 
 		if diff := cmp.Diff(p.AnnounceMailHeader, announcementHeader); diff != "" {
 			t.Errorf("announcement header mismatch (-want +got):\n%s", diff)
@@ -359,6 +379,9 @@ We have tagged version v1.1.0 of golang.org/x/net in order to address the follow
 Cheers,
 Go Security team
 `
+		if want := "Subject: " + wantSubject + "\n\n" + wantText; !slices.Contains(previewAtApproval, want) {
+			t.Errorf("Wait to Announce log at approval = %q, want entry %q", previewAtApproval, want)
+		}
 		if diff := cmp.Diff(wantText, announcementMessage.BodyText); diff != "" {
 			t.Errorf("announcement text mismatch (-want +got):\n%s", diff)
 		}

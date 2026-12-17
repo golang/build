@@ -37,6 +37,18 @@ func TestAnnounceReleaseShortContext(t *testing.T) {
 	})
 }
 
+func TestPreviewReleaseAnnouncement(t *testing.T) {
+	var log workflowtest.CapturingLogger
+	ctx := &workflow.TaskContext{Context: t.Context(), Logger: &log}
+	if err := PreviewReleaseAnnouncement(ctx, KindRC, []Published{{Version: "go1.25rc1"}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	want := "Subject: Go 1.25 Release Candidate 1 is released\n\n" + testdataFile(t, "announce-rc.txt")
+	if diff := cmp.Diff([]string{want}, log.Lines); diff != "" {
+		t.Errorf("preview log mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestAnnouncementMail(t *testing.T) {
 	tests := [...]struct {
 		name        string
