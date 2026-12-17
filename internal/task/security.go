@@ -554,6 +554,17 @@ func SubmitChanges(ctx *wf.TaskContext, client GerritClient, chains [][]*gerrit.
 				continue
 			}
 			ctx.DisableRetries()
+			// Gerrit confusingly submits a topic in CL-number order,
+			// not dependency order, so a stack whose numbers do not
+			// ascend either fails to submit or lands out of order.
+			// TODO(crbug.com/40003843): Drop this workaround after the issue is fixed in Gerrit.
+			if !slices.IsSortedFunc(open, func(a, b *gerrit.ChangeInfo) int { return a.ChangeNumber - b.ChangeNumber }) {
+				var stack []string
+				for _, ci := range open {
+					stack = append(stack, strconv.Itoa(ci.ChangeNumber))
+				}
+				return "", false, fmt.Errorf("topic %s is ready but cannot be submitted: Gerrit submits a topic in CL-number order, and this stack's order is %s; remove the topic from each CL, submit them one at a time in that order, then retry", open[0].Topic, strings.Join(stack, ", "))
+			}
 			if _, err := client.SubmitChange(ctx, open[0].ID); err != nil {
 				return "", false, err
 			}
