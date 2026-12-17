@@ -117,3 +117,38 @@ func TestPublicizePrivateChangesAlreadyPublicized(t *testing.T) {
 		}
 	})
 }
+
+func TestPrepareDisclosureStackOnMovingBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name, publicFile, content string
+		wantWIP, wantErr          bool
+	}{
+		{"unrelated", "other", "unrelated change", false, false},
+		{"conflict", "second", "public edit", true, false},
+		{"already-applied", "second", "private edit", false, true}, // An empty cherry-pick is not a conflict.
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := NewFakeRepo(t, "go")
+			base := repo.Commit(map[string]string{"second": "base"})
+			repo.Branch("checkpoint", base)
+			repo.CommitOnBranchWithMessage("checkpoint", "first fix", map[string]string{"first": "new file"})
+			tip := repo.CommitOnBranchWithMessage("checkpoint", "second fix\n\nChange-Id: I0000000000000000000000000000000000000002", map[string]string{"second": "private edit"})
+			master := repo.Commit(map[string]string{tc.publicFile: tc.content})
+			ctx := &wf.TaskContext{Context: t.Context(), Logger: &workflowtest.Logger{T: t}}
+			wip, err := prepareDisclosureStack(ctx, repo.dir, PublicizeParams{TargetBranch: "master", StartingHead: base, SecurityCommit: tip, AllowPublicBranchAdvance: true})
+			if (err != nil) != tc.wantErr || wip != tc.wantWIP {
+				t.Fatalf("prepareDisclosureStack = (%v, %v), want WIP %v, error %v", wip, err, tc.wantWIP, tc.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			wantBase := master
+			if wip {
+				wantBase = base
+			}
+			if got := strings.TrimSpace(string(repo.runGit("rev-parse", "HEAD~2"))); got != wantBase {
+				t.Errorf("stack base = %s, want %s", got, wantBase)
+			}
+		})
+	}
+}

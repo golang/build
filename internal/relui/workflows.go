@@ -445,7 +445,7 @@ func registerProdReleaseWorkflows(ctx context.Context, h *DefinitionHolder, buil
 		}
 
 		rm := wf.Const[*relmeta.ReleaseMilestone](nil)
-		addCommTasks(wd, build, comm, r.kind, wf.Slice(published), securitySummary, securityFixes, coordinators, rm, wf.Const[[]*task.PatchChanges](nil), wf.Const[[]string](nil))
+		addCommTasks(wd, build, comm, r.kind, wf.Slice(published), securitySummary, securityFixes, coordinators, rm, wf.Const(task.Checkpoint{}), wf.Const[[]*task.PatchChanges](nil), wf.Const[[]string](nil))
 		if r.major >= currentMajor {
 			wf.Action1(wd, "update-proxy-test", version.UpdateProxyTestRepo, published)
 		}
@@ -550,7 +550,7 @@ func createMinorReleaseWorkflow(build *BuildReleaseTasks, milestone *task.Milest
 
 	securitySummary := wf.Task1(wd, "Get short security content summary from metadata", comm.GetSecuritySummary, milestoneNum)
 	securityFixes := wf.Task1(wd, "Get security release notes from metadata", comm.GetSecurityReleaseNotes, milestoneNum)
-	addCommTasks(wd, build, comm, task.KindMinor, wf.Slice(currPublished, prevPublished), securitySummary, securityFixes, coordinators, rm, cls, securityReviewers)
+	addCommTasks(wd, build, comm, task.KindMinor, wf.Slice(currPublished, prevPublished), securitySummary, securityFixes, coordinators, rm, checkpoint, cls, securityReviewers)
 	wf.Action1(wd, "update-proxy-test", version.UpdateProxyTestRepo, currPublished)
 
 	return wd, nil
@@ -560,7 +560,7 @@ func addCommTasks(
 	wd *wf.Definition, build *BuildReleaseTasks, comm task.CommunicationTasks,
 	kind task.ReleaseKind, published wf.Value[[]task.Published], securitySummary wf.Value[string],
 	securityFixes, coordinators wf.Value[[]string], rm wf.Value[*relmeta.ReleaseMilestone],
-	patches wf.Value[[]*task.PatchChanges], securityReviewers wf.Value[[]string],
+	checkpoint wf.Value[task.Checkpoint], patches wf.Value[[]*task.PatchChanges], securityReviewers wf.Value[[]string],
 ) {
 	okayToAnnounce := wf.Action0(wd, "Wait to Announce", build.ApproveAction, wf.After(published))
 
@@ -572,7 +572,8 @@ func addCommTasks(
 	blueskyURL := wf.Task4(wd, "post-bluesky", comm.SkeetRelease, wf.Const(kind), published, securitySummary, announcementURL, wf.After(okayToAnnounce))
 
 	updated := wf.Action2(wd, "Update GitHub issues", task.UpdateGitHubIssues, wf.Const(build.GitHub), rm, wf.After(announcementURL))
-	converted := wf.Task6(wd, "convert-internal-changelists", task.ConvertPatchChangelists, wf.Const(build.PrivateGerritClient), wf.Const(build.GerritClient), wf.Const(build.GerritProject), rm, patches, securityReviewers, wf.After(announcementURL))
+	upstreamed := wf.Task2(wd, "Upstream PRIVATE-track security fixes to master (if any)", build.upstreamSecurityCLsToMain, checkpoint, coordinators, wf.After(announcementURL))
+	converted := wf.Task6(wd, "convert-internal-changelists", task.ConvertPatchChangelists, wf.Const(build.PrivateGerritClient), wf.Const(build.GerritClient), wf.Const(build.GerritProject), rm, patches, securityReviewers, wf.After(announcementURL), wf.After(upstreamed))
 	vulndbChangeID := wf.Task5(wd, "file-vulndb-reports", task.CreateVulnReports, wf.Const(build.GerritClient), converted, wf.Const(task.StdVulnModuleInfo), announcementURL, securityReviewers, wf.After(updated))
 
 	wf.Output(wd, "Announcement URL", announcementURL)
@@ -877,6 +878,37 @@ func (b *BuildReleaseTasks) publicizePrivateSecurityCLs(ctx *wf.TaskContext,
 		SecurityCommit: securityCommit,
 		Labels:         []string{"Auto-Submit+1", "TryBot-Bypass+1"},
 		Reviewers:      reviewers,
+	})
+}
+
+// upstreamSecurityCLsToMain mails the security fixes on the checkpoint branch
+// to public master, as WIP if they conflict with newer commits.
+func (b *BuildReleaseTasks) upstreamSecurityCLsToMain(ctx *wf.TaskContext, cp task.Checkpoint, reviewers []string) (changeIDs []string, _ error) {
+	if cp.Branch == "" {
+		ctx.Printf("No PRIVATE-track security fix CLs to upstream.")
+		return nil, nil
+	}
+	securityCommit, err := task.ReadCheckpointHead(ctx, b.PrivateGerritClient, b.PrivateGerritProject, cp)
+	if err != nil {
+		return nil, err
+	}
+	if securityCommit == cp.StartingHead {
+		ctx.Printf("No security fixes on the checkpoint branch.")
+		return nil, nil
+	}
+	return task.PublicizePrivateChanges(ctx, task.PublicizeParams{
+		Git:                      b.Git,
+		Public:                   b.GerritClient,
+		Project:                  b.GerritProject,
+		TargetBranch:             "master",
+		AllowPublicBranchAdvance: true,
+		StartingHead:             cp.StartingHead,
+		Private:                  b.PrivateGerritClient,
+		PrivateProject:           b.PrivateGerritProject,
+		PrivateBranch:            cp.Branch,
+		SecurityCommit:           securityCommit,
+		Labels:                   []string{"Commit-Queue+1"},
+		Reviewers:                reviewers,
 	})
 }
 

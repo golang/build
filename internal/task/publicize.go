@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"time"
 
 	"golang.org/x/build/gerrit"
 	wf "golang.org/x/build/internal/workflow"
@@ -27,6 +26,10 @@ type PublicizeParams struct {
 	SecurityCommit string
 	Labels         []string
 	Reviewers      []string
+
+	// AllowPublicBranchAdvance replays the fixes on a descendant of StartingHead.
+	// If they conflict, mail the whole stack on StartingHead as WIP without labels.
+	AllowPublicBranchAdvance bool
 }
 
 // PublicizePrivateChanges fetches in.SecurityCommit and then upstreams it to the public origin
@@ -52,7 +55,7 @@ func PublicizePrivateChanges(ctx *wf.TaskContext, in PublicizeParams) (changeIDs
 	topic := SecurityTopic(ctx, in.Project, in.TargetBranch, "public")
 	if head, err := in.Public.ReadBranchHead(ctx, in.Project, in.TargetBranch); err != nil {
 		return nil, fmt.Errorf("reading public branch head (safe to retry this step): %w", err)
-	} else if head != in.StartingHead {
+	} else if head != in.StartingHead && !in.AllowPublicBranchAdvance {
 		return nil, fmt.Errorf("head of public %q branch is %q, want %q; retrying this step alone will not help; restart the release workflow to re-coalesce against the current head", in.TargetBranch, head, in.StartingHead)
 	}
 	if head, err := in.Private.ReadBranchHead(ctx, in.PrivateProject, in.PrivateBranch); err != nil {
@@ -90,14 +93,17 @@ func PublicizePrivateChanges(ctx *wf.TaskContext, in PublicizeParams) (changeIDs
 		return existingCLs, nil
 	}
 
-	if _, err := repo.RunCommand(ctx, "cherry-pick", in.StartingHead+".."+in.SecurityCommit); err != nil {
-		return nil, fmt.Errorf("cherry-picking security fixes (safe to retry this step): %w", err)
+	wip, err := prepareDisclosureStack(ctx, repo, in)
+	if err != nil {
+		return nil, err
 	}
-	ctx.Printf("cherry-picked")
-
 	options := []string{"topic=" + topic}
-	for _, l := range in.Labels {
-		options = append(options, "l="+l)
+	if wip {
+		options = append(options, "wip")
+	} else {
+		for _, l := range in.Labels {
+			options = append(options, "l="+l)
+		}
 	}
 	reviewerEmails, err := coordinatorEmails(in.Reviewers)
 	if err != nil {
@@ -130,6 +136,55 @@ func PublicizePrivateChanges(ctx *wf.TaskContext, in PublicizeParams) (changeIDs
 	}
 
 	return changeIDs, nil
+}
+
+// prepareDisclosureStack decides the state of the whole topic before its single push.
+func prepareDisclosureStack(ctx *wf.TaskContext, repo *GitDir, in PublicizeParams) (wip bool, _ error) {
+	if in.AllowPublicBranchAdvance {
+		// In particular, don't push from the checkpoint base if it is no longer
+		// in public history: that could publish more than the intended fixes.
+		for _, tip := range []string{"HEAD", in.SecurityCommit} {
+			if _, err := repo.RunCommand(ctx, "merge-base", "--is-ancestor", in.StartingHead, tip); err != nil {
+				return false, fmt.Errorf("checkpoint base %s is not an ancestor of %s: %v", in.StartingHead, tip, err)
+			}
+		}
+	}
+	pick := func() error {
+		_, err := repo.RunCommand(ctx, "cherry-pick", in.StartingHead+".."+in.SecurityCommit)
+		return err
+	}
+	cherryPickError := pick()
+	if cherryPickError == nil {
+		return false, nil
+	}
+	if !in.AllowPublicBranchAdvance {
+		return false, fmt.Errorf("cherry-picking security fixes (safe to retry this step): %v", cherryPickError)
+	}
+	// Only a real merge conflict gets the WIP fallback, not an empty
+	// cherry-pick, a bad object, or some other Git failure.
+	unmerged, err := repo.RunCommand(ctx, "ls-files", "--unmerged")
+	if err != nil {
+		return false, err
+	}
+	if len(unmerged) == 0 {
+		return false, fmt.Errorf("cherry-picking security fixes: %v", cherryPickError)
+	}
+	id, err := repo.RunCommand(ctx, "show", "-s", "--format=%(trailers:key=Change-Id,valueonly)", "CHERRY_PICK_HEAD")
+	if err != nil {
+		return false, err
+	}
+	ctx.Printf("Conflict replaying %s on %s. Mailing the stack as WIP on its original base; rebase and resolve before marking ready.",
+		"https://go-review.googlesource.com/q/"+strings.TrimSpace(string(id)), in.TargetBranch)
+	if _, err := repo.RunCommand(ctx, "cherry-pick", "--abort"); err != nil {
+		return false, err
+	}
+	if _, err := repo.RunCommand(ctx, "reset", "--hard", in.StartingHead); err != nil {
+		return false, err
+	}
+	if err := pick(); err != nil {
+		return false, fmt.Errorf("replaying security fixes on checkpoint base: %v", err)
+	}
+	return true, nil
 }
 
 func checkPublicizedTopic(ctx *wf.TaskContext, public GerritClient, ids []string, topic string) error {
@@ -228,15 +283,12 @@ func ResolveExternalChangelists(ctx *wf.TaskContext, private, public GerritClien
 			if len(id) != 41 || !changeIDRe.MatchString("Change-Id: "+id) {
 				return nil, fmt.Errorf("private CL %s has invalid Change-Id (manual intervention required)", clURL)
 			}
-			ci, err := AwaitCondition(ctx, time.Minute, func() (*gerrit.ChangeInfo, bool, error) {
-				ci, err := findPublicChange(ctx, public, project, "master", id)
-				if ci == nil && err == nil {
-					ctx.Printf("awaiting public master CL for %s (Change-Id %s)", clURL, id)
-				}
-				return ci, ci != nil, err
-			})
+			ci, err := findPublicChange(ctx, public, project, "master", id)
 			if err != nil {
 				return nil, err
+			}
+			if ci == nil {
+				return nil, fmt.Errorf("no public master CL for %s (Change-Id %s); mail it to master, then retry", clURL, id)
 			}
 			external[clURL] = fmt.Sprintf("https://go.dev/cl/%d", ci.ChangeNumber)
 		}
