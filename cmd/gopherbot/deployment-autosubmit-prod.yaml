@@ -30,7 +30,7 @@ spec:
         env:
         - name: XDG_CACHE_HOME
           value: "/cache"
-        command: ["/gopherbot", "-daemon", "-only-run=auto-submit CLs", "-auto-submit-project=build"]  # keep -auto-submit-project in sync with other deployment
+        command: ["/gopherbot", "-daemon", "-only-run=auto-submit CLs"]  # keep -only-run in sync with -skip-task in the other deployment
         securityContext:
           seccompProfile:
             type: RuntimeDefault

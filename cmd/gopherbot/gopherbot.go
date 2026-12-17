@@ -60,9 +60,8 @@ var (
 	// token file with a colon in between the email and password.
 	gerritTokenFile = flag.String("gerrit-token-file", filepath.Join(os.Getenv("HOME"), "keys", "gerrit-gobot"), `File to load Gerrit token from. File should be of form <git-email>:<token>`)
 
-	onlyRun = flag.String("only-run", "", "if non-empty, the name of a task to run. Mostly for debugging, but tasks (like 'kicktrain') may choose to only run in explicit mode")
-
-	autoSubmitProject = flag.String("auto-submit-project", "", "if non-empty, the name of a project to run the 'auto-submit CLs' task on; prefix with '-' to invert logic")
+	onlyRun  = flag.String("only-run", "", "if non-empty, the name of a task to solely run. Mutually exclusive with -skip-task. Mostly for debugging, but tasks (like 'kicktrain') may choose to only run in explicit mode.")
+	skipTask = flag.String("skip-task", "", "if non-empty, the name of a task to skip. Mutually exclusive with -only-run.")
 )
 
 func init() {
@@ -71,7 +70,7 @@ func init() {
 		fmt.Fprintf(output, "gopherbot runs Go's gopherbot role account on GitHub and Gerrit.\n\n")
 		flag.PrintDefaults()
 		fmt.Fprintln(output, "")
-		fmt.Fprintln(output, "Tasks (can be used for the -only-run flag):")
+		fmt.Fprintln(output, "Tasks (can be used for the -only-run and -skip-task flags):")
 		for _, t := range tasks {
 			fmt.Fprintf(output, "  %q\n", t.name)
 		}
@@ -233,6 +232,21 @@ type githubIssue struct {
 
 func main() {
 	flag.Parse()
+	if flag.NArg() != 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
+
+	if *onlyRun != "" && *skipTask != "" {
+		fmt.Fprintln(flag.CommandLine.Output(), "at most one of -only-run and -skip-task can be set at once")
+		os.Exit(2)
+	} else if *onlyRun != "" && !slices.ContainsFunc(tasks, func(t task) bool { return t.name == *onlyRun }) {
+		fmt.Fprintf(flag.CommandLine.Output(), "the -only-run flag value %q doesn't match any known task\n", *onlyRun)
+		os.Exit(2)
+	} else if *skipTask != "" && !slices.ContainsFunc(tasks, func(t task) bool { return t.name == *skipTask }) {
+		fmt.Fprintf(flag.CommandLine.Output(), "the -skip-task flag value %q doesn't match any known task\n", *skipTask)
+		os.Exit(2)
+	}
 
 	var sc *secret.Client
 	if metadata.OnGCE() {
@@ -452,10 +466,12 @@ type gopherbot struct {
 	}
 }
 
-var tasks = []struct {
+type task struct {
 	name string
 	fn   func(*gopherbot, context.Context) error
-}{
+}
+
+var tasks = []task{
 	// Tasks that are specific to the golang/go repo.
 	{"kicktrain", (*gopherbot).getOffKickTrain},
 	{"label access issues", (*gopherbot).labelAccessIssues},
@@ -535,6 +551,8 @@ func (b *gopherbot) doTasks(ctx context.Context) []error {
 	var errs []error
 	for _, task := range tasks {
 		if *onlyRun != "" && task.name != *onlyRun {
+			continue
+		} else if *skipTask != "" && task.name == *skipTask {
 			continue
 		}
 		err := task.fn(b, ctx)
@@ -2593,15 +2611,6 @@ func (b *gopherbot) autoSubmitCLs(ctx context.Context) error {
 	return b.corpus.Gerrit().ForeachProjectUnsorted(func(gp *maintner.GerritProject) error {
 		if gp.Server() != "go.googlesource.com" {
 			return nil
-		}
-		if *autoSubmitProject != "" {
-			if projToSkip, ok := strings.CutPrefix(*autoSubmitProject, "-"); ok && gp.Project() == projToSkip {
-				// The -auto-submit-project='-proj' flag value means to skip "proj".
-				return nil
-			} else if !ok && gp.Project() != *autoSubmitProject {
-				// The -auto-submit-project='proj' flag value means to skip all other projects but "proj".
-				return nil
-			}
 		}
 		return gp.ForeachOpenCL(func(cl *maintner.GerritCL) error {
 			gc := gerritChange{gp.Project(), cl.Number}
