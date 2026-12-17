@@ -197,10 +197,15 @@ func MoveAndRebaseAll(ctx *wf.TaskContext, client GerritClient, cp Checkpoint, p
 			if err != nil {
 				return nil, err
 			}
-			if ci.Status != gerrit.ChangeStatusMerged {
+			if ci.Status != gerrit.ChangeStatusMerged && !ci.WorkInProgress {
 				if err := client.MarkWorkInProgress(ctx, ci.ID); err != nil {
-					return nil, err
+					// A retry may race with a human or a previous attempt that
+					// already quarantined the CL. That is the desired state.
+					if !errors.Is(err, gerrit.ErrNotModified) {
+						return nil, err
+					}
 				}
+				ci.WorkInProgress = true
 			}
 			changes = append(changes, ci)
 		}

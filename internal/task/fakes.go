@@ -861,6 +861,10 @@ func (g *FakeGerrit) MarkWorkInProgress(_ context.Context, id string) error {
 	if ci.Status == gerrit.ChangeStatusMerged {
 		return NewGerritHTTPError(http.StatusConflict, "change is merged\n")
 	}
+	// Real Gerrit rejects marking a change WIP when it already is.
+	if ci.WorkInProgress {
+		return NewGerritHTTPError(http.StatusConflict, "change is already work in progress\n")
+	}
 	ci.WorkInProgress = true
 	return nil
 }

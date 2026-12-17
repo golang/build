@@ -87,7 +87,8 @@ func (e *HTTPError) Is(target error) bool {
 		// As of writing, this error text is the only way to distinguish different Conflict errors. See
 		// https://cs.opensource.google/gerrit/gerrit/gerrit/+/master:java/com/google/gerrit/server/restapi/change/ChangeEdits.java;l=346;drc=d338da307a518f7f28b94310c1c083c997ca3c6a
 		// https://cs.opensource.google/gerrit/gerrit/gerrit/+/master:java/com/google/gerrit/server/edit/ChangeEditModifier.java;l=453;drc=3bc970bb3e689d1d340382c3f5e5285d44f91dbf
-		return e.Res.StatusCode == http.StatusConflict && bytes.Contains(e.Body, []byte("no changes were made"))
+		return e.Res.StatusCode == http.StatusConflict &&
+			(bytes.Contains(e.Body, []byte("no changes were made")) || bytes.Contains(e.Body, []byte("change is already work in progress")))
 	default:
 		return false
 	}
@@ -1338,6 +1339,7 @@ func (c *Client) SetCommitMessage(ctx context.Context, changeID string, cmi Comm
 }
 
 // MarkWorkInProgress marks the given change as work in progress.
+// If the change is already marked as work in progress, an error satisfying [errors.Is](err, [ErrNotModified]) is returned.
 //
 // See https://gerrit-review.googlesource.com/Documentation/rest-api-changes.html#set-work-in-progress.
 func (c *Client) MarkWorkInProgress(ctx context.Context, changeID string) error {
