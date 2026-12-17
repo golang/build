@@ -164,7 +164,7 @@ func (x *PrivXPatch) MailAnnouncement(ctx *wf.TaskContext, tagged TagRepo, rm *r
 		r.Security = append(r.Security, p.ReleaseNote)
 	}
 
-	mc, _, err := announcementMail(r)
+	mc, keywords, err := announcementMail(r)
 	if err != nil {
 		return SentMail{}, err
 	}
@@ -178,7 +178,7 @@ func (x *PrivXPatch) MailAnnouncement(ctx *wf.TaskContext, tagged TagRepo, rm *r
 		return SentMail{}, err
 	}
 
-	return SentMail{Subject: mc.Subject}, nil
+	return SentMail{mc.Subject, keywords}, nil
 }
 
 func (x *PrivXPatch) CreateVulnReports(ctx *wf.TaskContext, rm *relmeta.ReleaseMilestone, vulnerableAt *report.Version, tagged TagRepo, announceURL string, reviewers []string) (string, error) {

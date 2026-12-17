@@ -402,6 +402,7 @@ func announcementMail(data any) (_ MailContent, sentMailKeywords []string, _ err
 		name = "pre-announce-minor.md"
 	case golangOrgXAnnouncement:
 		name = "announce-x.md"
+		sentMailKeywords = []string{r.Version} // Rely on the version in body to differentiate "[security] Vulnerability in {{.Module}}" emails.
 	case golangOrgXPreAnnouncement:
 		name = "pre-announce-x.md"
 		sentMailKeywords = r.CVEs // Rely on CVEs in body to differentiate "[security] {{.Module}} fix pre-announcement" emails.
