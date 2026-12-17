@@ -7,6 +7,8 @@ package task
 import (
 	"context"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -55,16 +57,61 @@ func TestCheckAlreadyPublicizedIgnoresAbandoned(t *testing.T) {
 		if _, err := repo.RunCommand(ctx, "fetch", privGerrit.GitRepoURL("go"), "refs/heads/internal-release-branch.go1.26.1"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := repo.RunCommand(ctx, "cherry-pick", base+".."+securityCommit); err != nil {
+		// Leave HEAD at the public base and overwrite FETCH_HEAD. Neither should
+		// determine the expected security changes.
+		if _, err := repo.RunCommand(ctx, "fetch", pubGerrit.GitRepoURL("go"), "refs/heads/release-branch.go1.26"); err != nil {
 			t.Fatal(err)
 		}
 
-		existing, err := checkAlreadyPublicized(ctx, repo, pubGerrit, "go", "release-branch.go1.26", base)
+		existing, err := checkAlreadyPublicized(ctx, repo, pubGerrit, "go", "release-branch.go1.26", base, securityCommit)
 		if err != nil {
 			t.Fatalf("checkAlreadyPublicized: %v", err)
 		}
 		if len(existing) != 0 {
 			t.Errorf("checkAlreadyPublicized treated abandoned CLs as already publicized: %v", existing)
+		}
+
+		// Restore the CL and verify lookup uses the explicit security commit.
+		pubGerrit.AddChange("go", "pub-1", &gerrit.ChangeInfo{
+			ChangeID:     "I0000000000000000000000000000000000000001",
+			ChangeNumber: 9001,
+			Branch:       "release-branch.go1.26",
+			Status:       gerrit.ChangeStatusNew,
+		}, "crypto/tls: fix vuln")
+		existing, err = checkAlreadyPublicized(ctx, repo, pubGerrit, "go", "release-branch.go1.26", base, securityCommit)
+		if err != nil || !slices.Equal(existing, []string{"go~9001"}) {
+			t.Fatalf("checkAlreadyPublicized = %v, %v; want [go~9001], nil", existing, err)
+		}
+	})
+}
+
+func TestPublicizePrivateChangesAlreadyPublicized(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Requires bash shell scripting support.")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		pubRepo := NewFakeRepo(t, "go")
+		base := pubRepo.Commit(map[string]string{"README": "hello"})
+		privRepo := CloneFakeRepo(t, "go", pubRepo)
+		const changeID = "I0000000000000000000000000000000000000001"
+		privRepo.runGit("commit", "--allow-empty", "-m", "security fix\n\nChange-Id: "+changeID)
+		securityCommit := strings.TrimSpace(string(privRepo.runGit("rev-parse", "HEAD")))
+		pubGerrit := NewFakeGerrit(t, pubRepo)
+		privGerrit := NewFakeGerrit(t, privRepo)
+		pubGerrit.AddChange("go", "pub-1", &gerrit.ChangeInfo{
+			ChangeID:     changeID,
+			ChangeNumber: 9001,
+			Branch:       "master",
+			Status:       gerrit.ChangeStatusNew,
+		}, "security fix")
+		ctx := &wf.TaskContext{Context: context.Background(), Logger: &workflowtest.Logger{T: t, Task: t.Name()}}
+		existing, err := PublicizePrivateChanges(ctx, PublicizeParams{
+			Git: new(Git), Public: pubGerrit, Private: privGerrit,
+			Project: "go", TargetBranch: "master", StartingHead: base,
+			PrivateProject: "go", PrivateBranch: "master", SecurityCommit: securityCommit,
+		})
+		if err != nil || !slices.Equal(existing, []string{"go~9001"}) {
+			t.Fatalf("PublicizePrivateChanges = %v, %v; want [go~9001], nil", existing, err)
 		}
 	})
 }

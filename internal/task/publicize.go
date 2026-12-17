@@ -73,12 +73,8 @@ func PublicizePrivateChanges(ctx *wf.TaskContext, in PublicizeParams) (changeIDs
 		return nil, fmt.Errorf("fetching private branch (safe to retry this step): %w", err)
 	}
 	ctx.Printf("fetched")
-	if _, err := repo.RunCommand(ctx, "cherry-pick", in.StartingHead+".."+in.SecurityCommit); err != nil {
-		return nil, fmt.Errorf("cherry-picking security fixes (safe to retry this step): %w", err)
-	}
-	ctx.Printf("cherry-picked")
 
-	existingCLs, err := checkAlreadyPublicized(ctx, repo, in.Public, in.Project, in.TargetBranch, in.StartingHead)
+	existingCLs, err := checkAlreadyPublicized(ctx, repo, in.Public, in.Project, in.TargetBranch, in.StartingHead, in.SecurityCommit)
 	if err != nil {
 		return nil, err
 	}
@@ -89,6 +85,11 @@ func PublicizePrivateChanges(ctx *wf.TaskContext, in PublicizeParams) (changeIDs
 		}
 		return existingCLs, nil
 	}
+
+	if _, err := repo.RunCommand(ctx, "cherry-pick", in.StartingHead+".."+in.SecurityCommit); err != nil {
+		return nil, fmt.Errorf("cherry-picking security fixes (safe to retry this step): %w", err)
+	}
+	ctx.Printf("cherry-picked")
 
 	var refspec strings.Builder
 	fmt.Fprintf(&refspec, "HEAD:refs/for/%s", in.TargetBranch)
@@ -144,15 +145,16 @@ func PublicizePrivateChanges(ctx *wf.TaskContext, in PublicizeParams) (changeIDs
 var changeIDRe = regexp.MustCompile(`(?m)^Change-Id: (I[0-9a-f]{40})$`)
 
 // checkAlreadyPublicized returns a complete slice of already disclosed CLs
-// or an empty slice, indicating the caller owns pushing.
+// or an empty slice, indicating the caller owns pushing. The expected changes
+// come from startingHead..securityCommit, independently of the checkout state.
 //
 // If the number of resolved CLs does not match the complete list, an error
 // is returned. checkAlreadyPublicized assumes that any state that is not
 // "total disclosure" or "no disclosure" is an error requiring manual review.
-func checkAlreadyPublicized(ctx *wf.TaskContext, repo *GitDir, public GerritClient, project, targetBranch, startingHead string) ([]string, error) {
-	out, err := repo.RunCommand(ctx, "log", "--format=%H %B%x00", startingHead+"..HEAD")
+func checkAlreadyPublicized(ctx *wf.TaskContext, repo *GitDir, public GerritClient, project, targetBranch, startingHead, securityCommit string) ([]string, error) {
+	out, err := repo.RunCommand(ctx, "log", "--format=%H %B%x00", startingHead+".."+securityCommit)
 	if err != nil {
-		return nil, fmt.Errorf("listing cherry-picked commits: %w", err)
+		return nil, fmt.Errorf("listing security commits: %w", err)
 	}
 	type commitChangeID struct {
 		hash     string
