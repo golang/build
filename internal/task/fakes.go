@@ -1967,6 +1967,9 @@ func (f *FakeGitHub) EditIssue(_ context.Context, owner, repo string, number int
 		existing = &github.Issue{Number: &number}
 		f.Issues[number] = existing
 	}
+	if issue.Title != nil {
+		existing.Title = issue.Title
+	}
 	if issue.Body != nil {
 		existing.Body = issue.Body
 	}

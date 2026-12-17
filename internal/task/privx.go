@@ -207,19 +207,25 @@ func (x *PrivXPatch) vulnModuleInfo(p *relmeta.SecurityPatch, tagged TagRepo, vu
 	}, nil
 }
 
-// UpdateGitHubIssues updates the body of each security issue in rm
-// with a disclosure notice. It is a no-op when rm is nil or has no patches.
+// UpdateGitHubIssues updates the title and body of each security issue
+// in rm with the subject and the rest of its release note, followed by a
+// disclosure notice. It is a no-op when rm is nil or has no patches.
 func UpdateGitHubIssues(ctx *wf.TaskContext, gh GitHubClientInterface, rm *relmeta.ReleaseMilestone) error {
 	if rm == nil {
 		return nil
 	}
 	for _, p := range rm.Patches {
+		titleLines, note, _ := strings.Cut(p.ReleaseNote, "\n\n")
+		title := strings.ReplaceAll(titleLines, "\n", " ")
+		title = strings.TrimSuffix(strings.TrimSpace(title), ".")
+		disclosed := *p
+		disclosed.ReleaseNote = strings.TrimSpace(note)
 		var buf bytes.Buffer
-		if err := announceTmpl.ExecuteTemplate(&buf, "disclosure.md", p); err != nil {
+		if err := announceTmpl.ExecuteTemplate(&buf, "disclosure.md", &disclosed); err != nil {
 			return err
 		}
 		body := buf.String()
-		req := &github.IssueRequest{Body: &body}
+		req := &github.IssueRequest{Title: &title, Body: &body}
 		if _, _, err := gh.EditIssue(ctx, "golang", "go", int(p.GitHubIssueID), req); err != nil {
 			return err
 		}

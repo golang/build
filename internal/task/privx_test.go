@@ -535,8 +535,12 @@ Go Security team</p>
 				continue
 			}
 			body := issue.GetBody()
-			if !strings.Contains(body, p.ReleaseNote) {
-				t.Errorf("patch %d: issue body missing release note", p.ID)
+			title, note, _ := strings.Cut(p.ReleaseNote, "\n\n")
+			if got, want := issue.GetTitle(), strings.TrimSuffix(title, "."); got != want {
+				t.Errorf("patch %d: issue title = %q, want %q", p.ID, got, want)
+			}
+			if !strings.HasPrefix(body, strings.TrimSpace(note)+"\n") {
+				t.Errorf("patch %d: issue body does not start with the release note body, got:\n%s", p.ID, body)
 			}
 			wantTrailer := fmt.Sprintf("This was a [%s track](https://go.dev/doc/security/policy#%s) issue originally tracked in http://b/%d.", p.Track, strings.ToLower(string(p.Track)), p.ID)
 			if !strings.Contains(body, wantTrailer) {
@@ -657,7 +661,7 @@ func TestUpdateGitHubIssues(t *testing.T) {
 					ID:            100,
 					Track:         relmeta.Private,
 					Package:       "crypto/tls",
-					ReleaseNote:   "crypto/tls: bad handshake.\n\nA crafted ClientHello causes a panic.",
+					ReleaseNote:   "crypto/tls: bad\nhandshake.\n\nA crafted ClientHello causes a panic.",
 					GitHubIssueID: 11111,
 				},
 				{
@@ -672,15 +676,22 @@ func TestUpdateGitHubIssues(t *testing.T) {
 		if err := UpdateGitHubIssues(ctx, fakeGH, rm); err != nil {
 			t.Fatalf("UpdateGitHubIssues: %v", err)
 		}
-		for _, p := range rm.Patches {
+		want := []struct{ title, bodyPrefix string }{
+			{"crypto/tls: bad handshake", "A crafted ClientHello causes a panic.\n"},
+			{"net/http: request smuggling", "Malformed headers bypass validation.\n"},
+		}
+		for i, p := range rm.Patches {
 			issue, ok := fakeGH.Issues[int(p.GitHubIssueID)]
 			if !ok {
 				t.Errorf("patch %d: GitHub issue %d not found", p.ID, p.GitHubIssueID)
 				continue
 			}
 			body := issue.GetBody()
-			if !strings.Contains(body, p.ReleaseNote) {
-				t.Errorf("patch %d: issue body missing release note", p.ID)
+			if got, want := issue.GetTitle(), want[i].title; got != want {
+				t.Errorf("patch %d: issue title = %q, want %q", p.ID, got, want)
+			}
+			if !strings.HasPrefix(body, want[i].bodyPrefix) {
+				t.Errorf("patch %d: issue body does not start with the release note body, got:\n%s", p.ID, body)
 			}
 			wantTrailer := fmt.Sprintf("This was a [%s track](https://go.dev/doc/security/policy#%s) issue originally tracked in http://b/%d.", p.Track, strings.ToLower(string(p.Track)), p.ID)
 			if !strings.Contains(body, wantTrailer) {
