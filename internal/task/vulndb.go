@@ -337,7 +337,11 @@ func ConvertInternalChangelists(ctx *wf.TaskContext, private GerritClient, miles
 			return nil, err
 		}
 		if changeID != "" {
-			ctx.Printf("Awaiting review/submit of %s", changeID)
+			link := changeID
+			if num, ok := strings.CutPrefix(changeID, project+"~"); ok && numOnlyRE.MatchString(num) {
+				link = PrivateChangeURL(project, num)
+			}
+			ctx.Printf("Awaiting review/submit of %s", link)
 			if _, err := AwaitCondition(ctx, 10*time.Second, func() (string, bool, error) {
 				return private.Submitted(ctx, changeID, "")
 			}); err != nil {

@@ -8,6 +8,7 @@ import (
 	"context"
 	"path"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -578,11 +579,16 @@ security_patches:
 
 	t.Run("rewrites in place and refetches", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			ctx := &wf.TaskContext{Context: context.Background(), Logger: &workflowtest.Logger{T: t}}
+			var log workflowtest.CapturingLogger
+			ctx := &wf.TaskContext{Context: context.Background(), Logger: &log}
 			gc := newGerrit(t)
 			rm, err := ConvertInternalChangelists(ctx, gc, "77770001", external, wantReviewers)
 			if err != nil {
 				t.Fatal(err)
+			}
+			const wantLog = "Awaiting review/submit of https://go-internal-review.git.corp.google.com/c/security-metadata/+/1"
+			if !slices.Contains(log.Lines, wantLog) {
+				t.Errorf("task log = %q, want message %q", log.Lines, wantLog)
 			}
 			if got, want := rm.Patches[0].Changelists, []string{"https://go.dev/cl/558675", "https://go.dev/cl/558676"}; !reflect.DeepEqual(got, want) {
 				t.Errorf("private patch changelists = %v, want %v", got, want)
