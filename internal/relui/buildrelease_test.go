@@ -609,6 +609,7 @@ func newMinorCoalesceTestDeps(t *testing.T, withPrivatePatches bool, extraPatchY
 	smRepo.Branch("main", smHead)
 	var milestoneYAML string
 	if withPrivatePatches {
+		// Leave target_releases for the minor release workflow to populate.
 		milestoneYAML = `id: 99915010
 security_patches:
     - id: 40027190
@@ -619,9 +620,7 @@ security_patches:
       changelists:
         - https://go-internal-review.git.corp.google.com/c/go/+/1234
         - https://go-internal-review.git.corp.google.com/c/go/+/5678
-      target_releases:
-        - go1.26.1
-        - go1.25.1` + strings.Join(extraPatchYAML, "")
+` + strings.Join(extraPatchYAML, "")
 	} else {
 		// A milestone with only PUBLIC patches: the coalesce must short-circuit.
 		milestoneYAML = `id: 99915010
@@ -735,6 +734,17 @@ func TestMinorReleaseSecurityCoalesce(t *testing.T) {
 		// have to drive the full build. By then both minors' confirm tasks have
 		// finished.
 		runMinorReleaseToFailure(t, deps, privGerrit, nil, "", nil)
+
+		rm, err := task.FetchReleaseMilestone(deps.ctx, privGerrit, "99915010")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rm.Patches) != 1 {
+			t.Fatalf("got %d patches, want 1", len(rm.Patches))
+		}
+		if got, want := rm.Patches[0].TargetReleases, []string{"go1.26.1", "go1.25.1"}; !slices.Equal(got, want) {
+			t.Errorf("target_releases = %q, want %q", got, want)
+		}
 
 		branches, err := privGerrit.ListBranches(deps.ctx, "go")
 		if err != nil {

@@ -642,6 +642,9 @@ func (m *MilestoneTasks) CheckSecurityIssues(ctx *wf.TaskContext, rm *relmeta.Re
 	var problems []string
 	if rm != nil {
 		for _, p := range rm.Patches {
+			if mod := VulnModule(p.Package); (mod == "std" || mod == "cmd") && len(p.TargetReleases) == 0 {
+				return nil, fmt.Errorf("security patch %d (%s): missing target_releases", p.ID, p.Package)
+			}
 			number := int(p.GitHubIssueID)
 			if untracked[number] || p.Track == relmeta.Public {
 				// Prune issues found to be tracked.

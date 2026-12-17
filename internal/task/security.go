@@ -5,11 +5,13 @@
 package task
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -20,6 +22,7 @@ import (
 	wf "golang.org/x/build/internal/workflow"
 	goversion "golang.org/x/build/maintner/maintnerd/maintapi/version"
 	"golang.org/x/build/relmeta"
+	"gopkg.in/yaml.v3"
 )
 
 type PatchChanges struct {
@@ -645,4 +648,83 @@ func ConvertPatchChangelists(ctx *wf.TaskContext, private, public GerritClient, 
 
 func ReadCheckpointHead(ctx context.Context, client GerritClient, project string, cp Checkpoint) (string, error) {
 	return client.ReadBranchHead(ctx, project, cp.Branch)
+}
+
+// ProposeTargetReleases mails one CL for the std/cmd patches without target releases.
+func ProposeTargetReleases(ctx *wf.TaskContext, private GerritClient, milestoneNum string, nextMinors, reviewers []string) (string, error) {
+	if private == nil || milestoneNum == "" {
+		return "", nil
+	}
+	const project = "security-metadata"
+	head, err := private.ReadBranchHead(ctx, project, "main")
+	if err != nil {
+		return "", err
+	}
+	fp := path.Join("data", "milestones", milestoneNum+".yaml")
+	data, err := private.ReadFile(ctx, project, head, fp)
+	if err != nil {
+		return "", err
+	}
+	var rm relmeta.ReleaseMilestone
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true) // Don't drop unrecognized fields when rewriting the milestone.
+	if err := dec.Decode(&rm); err != nil {
+		return "", fmt.Errorf("decoding %s: %w", fp, err)
+	}
+	changed := false
+	for _, p := range rm.Patches {
+		if p == nil {
+			return "", fmt.Errorf("%s: null security patch", fp)
+		}
+		mod := VulnModule(p.Package)
+		if (mod == "std" || mod == "cmd") && len(p.TargetReleases) == 0 {
+			p.TargetReleases = nextMinors
+			changed = true
+		}
+	}
+	if !changed {
+		return "", nil
+	}
+	updated, err := yaml.Marshal(&rm)
+	if err != nil {
+		return "", err
+	}
+	subject := "data/milestones: add target releases for http://b/" + milestoneNum
+	query := fmt.Sprintf("project:%s branch:main status:open subject:%q", project, subject)
+	open, err := private.QueryChanges(ctx, query)
+	if err != nil {
+		return "", err
+	}
+
+	// A previous run may have created the CL without finishing the edit.
+	// Leave it to the coordinator to inspect it before retrying.
+	ctx.DisableRetries()
+	for _, cl := range open {
+		if cl.Subject == subject {
+			return "", fmt.Errorf("target release proposal already open: submit or abandon %s before retrying", PrivateChangeURL(project, cl.ChangeNumber))
+		}
+	}
+	return private.CreateAutoSubmitChange(ctx, gerrit.ChangeInput{
+		Project: project,
+		Branch:  "main",
+		Subject: subject,
+	}, reviewers, map[string]string{fp: string(updated)})
+}
+
+// AwaitSecurityMetadataChange waits for a proposed metadata edit, if any, to land.
+func AwaitSecurityMetadataChange(ctx *wf.TaskContext, private GerritClient, changeID string) error {
+	if changeID == "" {
+		ctx.Printf("No CL was necessary.")
+		return nil
+	}
+	const project = "security-metadata"
+	link := changeID
+	if num, ok := strings.CutPrefix(changeID, project+"~"); ok && numOnlyRE.MatchString(num) {
+		link = PrivateChangeURL(project, num)
+	}
+	ctx.Printf("Awaiting review/submit of %s", link)
+	_, err := AwaitCondition(ctx, 10*time.Second, func() (string, bool, error) {
+		return private.Submitted(ctx, changeID, "")
+	})
+	return err
 }

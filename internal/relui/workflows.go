@@ -490,7 +490,11 @@ func createMinorReleaseWorkflow(build *BuildReleaseTasks, milestone *task.Milest
 	securityReviewers := wf.Param(wd, task.SecurityReviewersParameter)
 	milestoneNum := wf.Param(wd, task.SecurityMilestoneParameter)
 
-	rm := wf.Task2(wd, "Fetch security milestone", task.FetchReleaseMilestone, wf.Const(build.PrivateGerritClient), milestoneNum)
+	private := wf.Const(build.PrivateGerritClient)
+	nextMinors := wf.Task1(wd, "Get next minor versions", version.GetNextMinorVersions, wf.Const([]int{currentMajor, prevMajor}))
+	targetCL := wf.Task4(wd, "Propose missing target releases", task.ProposeTargetReleases, private, milestoneNum, nextMinors, securityReviewers)
+	reviewed := wf.Action2(wd, "Await target release review", task.AwaitSecurityMetadataChange, private, targetCL)
+	rm := wf.Task2(wd, "Fetch security milestone", task.FetchReleaseMilestone, private, milestoneNum, wf.After(reviewed))
 	backports := wf.Task2(wd, "Check security issues", milestone.CheckSecurityIssues, rm, wf.Const(currentMajor+1))
 
 	// CLs are drafted by patch owners against `public`
@@ -498,21 +502,15 @@ func createMinorReleaseWorkflow(build *BuildReleaseTasks, milestone *task.Milest
 	// human should submit these patches; however, the
 	// workflow is hardened against accidental submission
 	// in order to provide idempotent checkpoint branches.
-	var (
-		vt            = wf.Const(version)
-		major         = wf.Const(currentMajor)
-		currPrevMajor = wf.Const([]int{currentMajor, prevMajor})
-		nextMinors    = wf.Task1(wd, "Get next minor versions", version.GetNextMinorVersions, currPrevMajor)
-	)
-	branchInfo := wf.Task3(wd, "Compute security branch names", computeSecurityBranchInfo, vt, major, nextMinors, wf.After(backports))
+	branchInfo := wf.Task3(wd, "Compute security branch names", computeSecurityBranchInfo, wf.Const(version), wf.Const(currentMajor), nextMinors, wf.After(backports))
 	cls := wf.Task3(wd, "Check private changes", build.checkPrivateChanges, rm, branchInfo, backports)
 
 	// All checkpoint branches are created with timestamp
 	// trailers to ensure workflow restarts are idempotent.
-	plan := wf.Task2(wd, "Plan private change chains", task.PlanPrivateChanges, wf.Const(build.PrivateGerritClient), cls)
+	plan := wf.Task2(wd, "Plan private change chains", task.PlanPrivateChanges, private, cls)
 	checkpoint := wf.Task2(wd, "Create checkpoint branch", build.createSecurityCheckpoint, branchInfo, cls, wf.After(plan))
-	prepared := wf.Task3(wd, "Move and rebase private changes", task.MoveAndRebaseAll, wf.Const(build.PrivateGerritClient), checkpoint, plan)
-	submitted := wf.Action3(wd, "Submit private changes", task.SubmitChanges, wf.Const(build.PrivateGerritClient), prepared, wf.Const(false))
+	prepared := wf.Task3(wd, "Move and rebase private changes", task.MoveAndRebaseAll, private, checkpoint, plan)
+	submitted := wf.Action3(wd, "Submit private changes", task.SubmitChanges, private, prepared, wf.Const(false))
 
 	// All internalBranches are created without a timestamp
 	// trailer; on workflow-abandon-and-restart, existing
@@ -548,8 +546,8 @@ func createMinorReleaseWorkflow(build *BuildReleaseTasks, milestone *task.Milest
 	currPublished := addSingleReleaseWorkflow(build, milestone, version, wd.Sub(fmt.Sprintf("Go 1.%d", currentMajor)), currentMajor, task.KindMinor, coordinators, coalesced, confirmed)
 	prevPublished := addSingleReleaseWorkflow(build, milestone, version, wd.Sub(fmt.Sprintf("Go 1.%d", prevMajor)), prevMajor, task.KindMinor, coordinators, coalesced, confirmed)
 
-	securitySummary := wf.Task1(wd, "Get short security content summary from metadata", comm.GetSecuritySummary, milestoneNum)
-	securityFixes := wf.Task1(wd, "Get security release notes from metadata", comm.GetSecurityReleaseNotes, milestoneNum)
+	securitySummary := wf.Task1(wd, "Get short security content summary from metadata", comm.GetSecuritySummary, milestoneNum, wf.After(reviewed))
+	securityFixes := wf.Task1(wd, "Get security release notes from metadata", comm.GetSecurityReleaseNotes, milestoneNum, wf.After(reviewed))
 	addCommTasks(wd, build, comm, task.KindMinor, wf.Slice(currPublished, prevPublished), securitySummary, securityFixes, coordinators, rm, checkpoint, cls, securityReviewers)
 	wf.Action1(wd, "update-proxy-test", version.UpdateProxyTestRepo, currPublished)
 

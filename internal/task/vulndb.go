@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"golang.org/x/build/gerrit"
 	wf "golang.org/x/build/internal/workflow"
@@ -336,17 +335,8 @@ func ConvertInternalChangelists(ctx *wf.TaskContext, private GerritClient, miles
 		if err != nil {
 			return nil, err
 		}
-		if changeID != "" {
-			link := changeID
-			if num, ok := strings.CutPrefix(changeID, project+"~"); ok && numOnlyRE.MatchString(num) {
-				link = PrivateChangeURL(project, num)
-			}
-			ctx.Printf("Awaiting review/submit of %s", link)
-			if _, err := AwaitCondition(ctx, 10*time.Second, func() (string, bool, error) {
-				return private.Submitted(ctx, changeID, "")
-			}); err != nil {
-				return nil, err
-			}
+		if err := AwaitSecurityMetadataChange(ctx, private, changeID); err != nil {
+			return nil, err
 		}
 	}
 	return FetchReleaseMilestone(ctx, private, milestoneNum)

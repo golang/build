@@ -339,16 +339,21 @@ func TestCheckSecurityIssues(t *testing.T) {
 		}
 		return issue
 	}
+	patch := func(id, issueID int64) *relmeta.SecurityPatch {
+		return &relmeta.SecurityPatch{ID: id, GitHubIssueID: issueID, Package: "net/http", TargetReleases: []string{"go1.26.1"}}
+	}
 	patches := func(issueIDs ...int64) *relmeta.ReleaseMilestone {
 		rm := &relmeta.ReleaseMilestone{}
 		for i, id := range issueIDs {
-			rm.Patches = append(rm.Patches, &relmeta.SecurityPatch{ID: int64(i + 1), GitHubIssueID: id})
+			rm.Patches = append(rm.Patches, patch(int64(i+1), id))
 		}
 		return rm
 	}
 	publicPatches := func(rm *relmeta.ReleaseMilestone, issueIDs ...int64) *relmeta.ReleaseMilestone {
 		for _, id := range issueIDs {
-			rm.Patches = append(rm.Patches, &relmeta.SecurityPatch{ID: int64(len(rm.Patches) + 1), GitHubIssueID: id, Track: relmeta.Public})
+			p := patch(int64(len(rm.Patches)+1), id)
+			p.Track = relmeta.Public
+			rm.Patches = append(rm.Patches, p)
 		}
 		return rm
 	}
@@ -373,6 +378,17 @@ func TestCheckSecurityIssues(t *testing.T) {
 			name:   "patches and issues are 1:1",
 			rm:     patches(123, 456),
 			issues: map[int]*github.Issue{123: secIssue("release-blocker", "Security"), 456: secIssue("Security", "release-blocker"), 789: secIssue("release-blocker")},
+		},
+		{
+			name:    "std patch without target releases",
+			rm:      &relmeta.ReleaseMilestone{Patches: []*relmeta.SecurityPatch{{ID: 1, GitHubIssueID: 123, Package: "net/http"}}},
+			issues:  map[int]*github.Issue{123: secIssue("release-blocker", "Security")},
+			wantErr: true,
+		},
+		{
+			name:   "x patch without target releases",
+			rm:     &relmeta.ReleaseMilestone{Patches: []*relmeta.SecurityPatch{{ID: 1, GitHubIssueID: 123, Package: "golang.org/x/net/http2"}}},
+			issues: map[int]*github.Issue{123: secIssue("release-blocker", "Security")},
 		},
 		{
 			name:    "patch without issue",
@@ -424,8 +440,12 @@ func TestCheckSecurityIssues(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tasks := &MilestoneTasks{
 				Client: &FakeGitHub{
-					Milestones:       map[int]string{1: "Go1.27", 2: "Go1.26.1"},
-					Issues:           tc.issues,
+					Milestones: map[int]string{1: "Go1.27", 2: "Go1.26.1"},
+					Issues:     tc.issues,
+					Comments: map[int][]*github.IssueComment{
+						123: {{User: &github.User{Login: new("gopherbot")}, Body: new("Backport issue(s) opened: #201 (for 1.26).")}},
+						456: {{User: &github.User{Login: new("gopherbot")}, Body: new("Backport issue(s) opened: #202 (for 1.26).")}},
+					},
 					DisallowComments: true,
 				},
 			}
