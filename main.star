@@ -557,6 +557,7 @@ BUILDER_TYPES = [
     "plan9-arm",
     "solaris-amd64",
     "wasip1-wasm32_wasmtime",
+    "wasip1-wasm32_wasmtime-stackswitch",
     "wasip1-wasm_wasmtime",
     "wasip1-wasm_wasmtime-stackswitch",
     "wasip1-wasm_wazero",
@@ -589,6 +590,7 @@ KNOWN_ISSUE_BUILDER_TYPES = {
     "linux-mipsle": known_issue(issue_number = 67304, hide_from_presubmit = False),
     "freebsd-riscv64": known_issue(issue_number = 73568, hide_from_presubmit = False),
     "openbsd-riscv64": known_issue(issue_number = 73569, hide_from_presubmit = False),
+    "wasip1-wasm32_wasmtime-stackswitch": known_issue(issue_number = 81963, hide_from_presubmit = False),
 
     # The known issue for these builder types tracks the work of starting to add them.
     # Skip the builder definitions for x/ repos to reduce noise.
@@ -1304,11 +1306,11 @@ RUN_MODS = {
         enabled = define_for_go_postsubmit_or_presubmit_with_filters(["src/cmd/compile/internal/(ssa|ssagen)/.+"]),
     ),
 
-    # Build and test with GOWASM=stackswitch feature, which enables WebAssembly
-    # stack switching support. The Wasm runtime versions that support it are
-    # selected in define_builder.
+    # Build and test with the stackswitch Wasm feature, which enables WebAssembly
+    # stack switching support. The feature environment variable (GOWASM or
+    # GOWASM32) and the Wasm runtime versions that support it are set in
+    # define_builder.
     "stackswitch": make_run_mod(
-        add_env = {"GOWASM": "stackswitch"},
         enabled = define_for_postsubmit(["go"], ["gotip"]),
     ),
 
@@ -1747,13 +1749,18 @@ def define_builder(env, project, go_branch_short, builder_type, known_issue):
     #   cipd search infra/3pp/tools/{wasm_runtime}/linux-amd64 -tag=version:{version}
     # Where wasm_runtime is one of nodejs, wasmtime, wazero.
     #
-    # GOWASM=stackswitch requires newer runtimes with support for the Wasm
-    # stack switching proposal.
+    # The stackswitch run mod enables Wasm stack switching through GOWASM on wasm,
+    # and through GOWASM32 on wasm32. GOWASM32 is added by go.dev/cl/872408 and has
+    # no effect before it lands. It requires newer runtimes with support for the
+    # Wasm stack switching proposal.
     #
     # GOARCH=wasm32 is supported only with GOOS=wasip1 as of writing (go.dev/issue/63131).
-    # It reuses the same go_wasip1_wasm_exec wrapper and Wasm runtimes as GOARCH=wasm.
+    # Its go_wasip1_wasm32_exec wrapper calls go_wasip1_wasm_exec, so it uses the
+    # same Wasm runtimes as GOARCH=wasm.
     stackswitch = "stackswitch" in run_mods
     if arch in ["wasm", "wasm32"]:
+        if stackswitch:
+            base_props["env"]["GOWASM32" if arch == "wasm32" else "GOWASM"] = "stackswitch"
         if os == "js":
             if arch != "wasm":
                 fail("GOOS=js is supported only with GOARCH=wasm, not %s" % arch)
