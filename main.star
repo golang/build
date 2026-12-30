@@ -2543,6 +2543,18 @@ def _define_go_ci():
         )
 
 def _define_go_internal_ci():
+    # Fast, reliable builders that external presubmit defers to postsubmit CI,
+    # but that we still want required on go-internal CLs because internal
+    # branches have no postsubmit CI.
+    extra_security_builders = [
+        "darwin-arm64-race",
+        "freebsd-amd64",
+        "freebsd-amd64-race",
+        "linux-amd64-nocgo",
+        "linux-arm64-race",
+        "windows-amd64-race",
+    ]
+
     for project in ["go", "net", "crypto", "image", "oauth2", "build", "mod", "website", "playground", "tools", "pkgsite", "review", "text", "exp"]:
         for go_branch_short, go_branch in INTERNAL_GO_BRANCHES.items():
             cq_group_name = ("go-internal_%s_%s" % (project, go_branch_short)).replace(".", "-")
@@ -2569,7 +2581,7 @@ def _define_go_internal_ci():
             )
 
             for builder_type in BUILDER_TYPES:
-                exists, presubmit, postsubmit, _, known_issue = enabled(LOW_CAPACITY_HOSTS, project, go_branch_short, builder_type, SECURITY_KNOWN_ISSUE_BUILDER_TYPES)
+                exists, presubmit, postsubmit, presubmit_filters, known_issue = enabled(LOW_CAPACITY_HOSTS, project, go_branch_short, builder_type, SECURITY_KNOWN_ISSUE_BUILDER_TYPES)
                 host_type = host_of(builder_type)
                 if host_type in DEFAULT_HOST_SUFFIX:
                     host_type += "_" + DEFAULT_HOST_SUFFIX[host_type]
@@ -2600,19 +2612,36 @@ def _define_go_internal_ci():
                 if not exists:
                     continue
 
-                # Define presubmit builders. Since there's no postsubmit to monitor,
-                # all possible completed builders that perform testing are required.
+                # Define presubmit builders. Base the required set on the external
+                # presubmit set (rather than requiring all postsubmit builders, which
+                # pulls in overloaded, slow, flaky, or experimental builders), plus
+                # extra_security_builders and unconditional longtest on go@gotip.
                 name, _ = define_builder(SECURITY_TRY_ENV, project, go_branch_short, builder_type, known_issue)
                 if presubmit != PRESUBMIT.DISABLED:
                     _, _, _, run_mods = split_builder_type(builder_type)
-                    builder_type_and_go_branch_short = "%s@%s" % (builder_type, go_branch_short)
+                    required = presubmit == PRESUBMIT.ENABLED
+                    filters = list(presubmit_filters) if required else []
+                    if postsubmit and known_issue == 0:
+                        if builder_type in extra_security_builders:
+                            required = True
+                            filters = []
+                        elif project == "go" and go_branch_short == "gotip" and required and "longtest" in run_mods:
+                            # Run the high-capacity longtest builders unconditionally on
+                            # go@gotip, matching release branches.
+                            filters = []
                     luci.cq_tryjob_verifier(
                         builder = name,
                         cq_group = cq_group_name,
                         disable_reuse = True,
-                        includable_only = any([r.startswith("perf") for r in run_mods]) or
-                                          (presubmit == PRESUBMIT.OPTIONAL and not postsubmit) or
-                                          known_issue != 0,
+                        includable_only = not required,
+                        location_filters = [
+                            cq.location_filter(
+                                gerrit_host_regexp = "go-internal-review.googlesource.com",
+                                gerrit_project_regexp = "^%s$" % project,
+                                path_regexp = filter,
+                            )
+                            for filter in filters
+                        ],
                     )
 
 _define_go_ci()
